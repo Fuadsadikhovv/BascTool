@@ -24,6 +24,7 @@ PRODUCT_CPE: dict[str, tuple[str, str]] = {
     "apache": ("apache", "http_server"),
     "openssh": ("openbsd", "openssh"),
     "microsoft iis": ("microsoft", "internet_information_services"),
+    "microsoft-iis": ("microsoft", "internet_information_services"),
     "iis httpd": ("microsoft", "internet_information_services"),
     "lighttpd": ("lighttpd", "lighttpd"),
     "litespeed": ("litespeed_technologies", "openlitespeed"),
@@ -81,18 +82,30 @@ def cpe22_to_23(cpe: str) -> str | None:
     return f"cpe:2.3:{body}:{tail}"
 
 
+# Too generic to match inside a longer product name ("Apache Solr" is not Apache httpd).
+_EXACT_ONLY = {"apache"}
+
+
+def _product_key(product: str) -> tuple[str, str] | None:
+    key = product.strip().lower()
+    if key in PRODUCT_CPE:
+        return PRODUCT_CPE[key]
+    best = None
+    for name, cand in PRODUCT_CPE.items():
+        if name in _EXACT_ONLY:
+            continue
+        if re.search(rf"(?<![a-z0-9]){re.escape(name)}(?![a-z0-9])", key):
+            if best is None or len(name) > len(best[0]):
+                best = (name, cand)
+    return best[1] if best else None
+
+
 def build_cpe(product: str | None, version: str | None) -> str | None:
     """Build a cpe:2.3 string for an application from a product name and version."""
     ver = clean_version(version)
     if not product or not ver:
         return None
-    key = product.strip().lower()
-    vp = PRODUCT_CPE.get(key)
-    if not vp:
-        for name, cand in PRODUCT_CPE.items():
-            if name in key:
-                vp = cand
-                break
+    vp = _product_key(product)
     if not vp:
         return None
     vendor, prod = vp
@@ -105,8 +118,10 @@ def cpe_for_port(cpes: list[str], product: str | None, version: str | None) -> s
     for c in cpes:
         c23 = cpe22_to_23(c)
         if c23 and c23.startswith("cpe:2.3:a:"):
-            if ver and ":*:*:*:*:*:*:*:*" in c23 and c23.split(":")[5] in ("", "*", "-"):
-                parts = c23.split(":")
+            parts = c23.split(":")
+            if parts[5] in ("", "*", "-"):
+                if not ver:
+                    continue  # a versionless CPE matches every CVE of the product
                 parts[5] = ver
                 c23 = ":".join(parts)
             return c23
@@ -118,9 +133,10 @@ def _cvss(metrics: dict) -> tuple[float | None, str]:
     for key in ("cvssMetricV31", "cvssMetricV30", "cvssMetricV2"):
         entries = metrics.get(key)
         if entries:
-            data = entries[0].get("cvssData", {})
+            entry = next((e for e in entries if e.get("type") == "Primary"), entries[0])
+            data = entry.get("cvssData", {})
             score = data.get("baseScore")
-            sev = (entries[0].get("baseSeverity") or data.get("baseSeverity")
+            sev = (entry.get("baseSeverity") or data.get("baseSeverity")
                    or _sev_from_score(score)).lower()
             return score, sev
     return None, "unknown"
@@ -145,7 +161,7 @@ def parse_nvd(data: dict) -> list[CVE]:
     for item in data.get("vulnerabilities", []):
         c = item.get("cve", {})
         cid = c.get("id", "")
-        if not cid:
+        if not cid or c.get("vulnStatus") == "Rejected":
             continue
         descs = [d["value"] for d in c.get("descriptions", []) if d.get("lang") == "en"]
         score, sev = _cvss(c.get("metrics", {}))
@@ -178,42 +194,73 @@ def rank(cves: list[CVE]) -> list[CVE]:
 
 # ------------------------------------------------------------------ live client
 class CVEClient:
+    """NVD allows 5 requests / 30 s without an API key and 50 / 30 s with one. Requests are
+    paced to stay under that; without pacing, lookups after the 5th silently fail."""
+
+    NVD_PAGE = 500  # fetch the whole (usually small) result set, then rank and cap locally
+
     def __init__(self, net, api_key: str | None = None, max_per_service: int = 15):
         self.net = net
         self.api_key = api_key
         self.max_per_service = max_per_service
+        self.interval = 0.7 if api_key else 6.5
+        self._next_slot = 0.0
+        self._pace_lock = asyncio.Lock()
         self._kev: set[str] | None = None
+        self._kev_lock = asyncio.Lock()
+
+    async def _pace(self) -> None:
+        loop = asyncio.get_running_loop()
+        async with self._pace_lock:
+            wait = self._next_slot - loop.time()
+            if wait > 0:
+                await asyncio.sleep(wait)
+            self._next_slot = loop.time() + self.interval
 
     async def _kev_set(self) -> set[str]:
-        if self._kev is None:
-            self._kev = set()
-            try:
-                await self.net.limiter.acquire()
-                r = await self.net.api.get(KEV_URL, timeout=60)
-                if r.status_code == 200:
-                    self._kev = parse_kev(r.json())
-            except (httpx.HTTPError, ValueError):
-                pass
+        async with self._kev_lock:
+            if self._kev is None:
+                self._kev = set()
+                try:
+                    await self.net.limiter.acquire()
+                    r = await self.net.api.get(KEV_URL, timeout=60)
+                    if r.status_code == 200:
+                        self._kev = parse_kev(r.json())
+                except (httpx.HTTPError, ValueError):
+                    pass
         return self._kev
 
-    async def lookup(self, cpe23: str) -> list[CVE]:
+    async def _nvd(self, cpe23: str) -> list[CVE] | None:
         headers = {"apiKey": self.api_key} if self.api_key else {}
-        params = {"virtualMatchString": cpe23, "resultsPerPage": self.max_per_service}
-        try:
-            await self.net.limiter.acquire()
-            r = await self.net.api.get(NVD_URL, params=params, headers=headers, timeout=60)
-            if r.status_code != 200:
-                return []
-            cves = parse_nvd(r.json())
-        except (httpx.HTTPError, ValueError):
-            return []
+        params = {"virtualMatchString": cpe23, "resultsPerPage": self.NVD_PAGE}
+        for attempt in range(3):
+            await self._pace()
+            try:
+                r = await self.net.api.get(NVD_URL, params=params, headers=headers, timeout=60)
+            except httpx.HTTPError:
+                continue
+            if r.status_code == 200:
+                try:
+                    return parse_nvd(r.json())
+                except ValueError:
+                    return None
+            if r.status_code in (403, 429, 500, 502, 503, 504):  # rate limited / busy
+                await asyncio.sleep(self.interval * (attempt + 2))
+                continue
+            return None
+        return None
+
+    async def lookup(self, cpe23: str) -> list[CVE] | None:
+        """CVEs for a CPE, ranked and capped. None means NVD could not be queried."""
+        cves = await self._nvd(cpe23)
         if not cves:
-            return []
+            return cves
         kev = await self._kev_set()
         for c in cves:
             c.kev = c.id in kev
-        await self._add_epss(cves)
-        return rank(cves)[: self.max_per_service]
+        top = rank(cves)[: self.max_per_service]
+        await self._add_epss(top)
+        return top
 
     async def _add_epss(self, cves: list[CVE]) -> None:
         ids = ",".join(c.id for c in cves)

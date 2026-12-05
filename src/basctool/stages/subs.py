@@ -16,7 +16,7 @@ from ..console import alert, detail, good, info, progress, warn
 from ..context import Context
 from ..models import Subdomain, SubsResult
 from ..net import bounded_gather
-from ..takeover import TAKEOVER_SIGNATURES, detect_takeover
+from ..takeover import detect_takeover, is_candidate
 from ..target import TargetError, normalize_hostname
 from ..tools import run_cmd, which
 
@@ -211,11 +211,6 @@ async def probe_live(ctx: Context, name: str) -> list[str]:
     return live
 
 
-def _takeover_needle(cname: str) -> bool:
-    c = cname.lower()
-    return any(needle in c for _, needle, _ in TAKEOVER_SIGNATURES)
-
-
 async def _grab_body(ctx: Context, name: str) -> str:
     for scheme in ("https", "http"):
         try:
@@ -299,13 +294,17 @@ async def run(ctx: Context) -> SubsResult:
         await bounded_gather(httpable, live, limit=ctx.cfg.concurrency, on_done=lambda: prog.advance(task))
 
     # Subdomain takeover: names whose CNAME points at a third-party service.
-    candidates = [s for s in subs if ctx.scope.host_in_scope(s.name)
-                  and any(_takeover_needle(c) for c in s.cnames)]
+    # Scope: the HTTP fingerprint request goes through the same gate as the live check. A name that
+    # was classified third-party (its CNAME points at the provider) gets the DNS-only check:
+    # a dangling CNAME is detected from resolution alone, without contacting the provider.
+    candidates = [s for s in subs if ctx.scope.host_in_scope(s.name) and is_candidate(s.cnames)]
     if candidates:
         info(f"Checking {len(candidates)} name(s) for subdomain takeover")
 
         async def tko(sub: Subdomain) -> None:
-            body = await _grab_body(ctx, sub.name)
+            body = ""
+            if sub.ips and (await ctx.may_http(sub.name))[0]:
+                body = await _grab_body(ctx, sub.name)
             note = detect_takeover(sub.cnames, body, resolves=bool(sub.ips))
             if note:
                 sub.takeover = note

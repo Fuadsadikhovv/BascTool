@@ -36,16 +36,23 @@ def _tag(record: str, tag: str) -> str | None:
 def analyze(domain_txt: list[str], dmarc_txt: list[str], dkim_selectors: list[str]) -> EmailSecurity:
     """domain_txt: TXT of the domain; dmarc_txt: TXT of _dmarc.<domain>."""
     es = EmailSecurity(dkim_selectors=sorted(dkim_selectors))
-    es.spf = find_spf(domain_txt)
+    spf_records = [r.strip().strip('"') for r in domain_txt if r.strip().strip('"').lower().startswith("v=spf1")]
+    es.spf = spf_records[0] if spf_records else None
+    if len(spf_records) > 1:
+        es.issues.append(f"{len(spf_records)} SPF records published: SPF permerror, receivers ignore SPF")
     if es.spf:
-        m = re.search(r"([-~?+]all)\b", es.spf)
+        # "all" without a qualifier means "+all".
+        m = re.search(r"(?:^|\s)([-~?+]?)all(?=\s|$)", es.spf, re.I)
         if m:
-            policy, issue = SPF_ALL.get(m.group(1), ("?", None))
-            es.spf_policy = m.group(1)
+            mech = (m.group(1) or "+") + "all"
+            _, issue = SPF_ALL[mech]
+            es.spf_policy = mech
             if issue:
                 es.issues.append(issue)
+        elif re.search(r"(?:^|\s)redirect=", es.spf, re.I):
+            es.spf_policy = "redirect"  # policy is inherited from the redirect target
         else:
-            es.issues.append("SPF record has no 'all' mechanism: incomplete policy")
+            es.issues.append("SPF record has no 'all' mechanism: unlisted senders get a neutral result")
     else:
         es.issues.append("No SPF record: the domain can be spoofed in email")
 
@@ -61,9 +68,8 @@ def analyze(domain_txt: list[str], dmarc_txt: list[str], dkim_selectors: list[st
     else:
         es.dmarc_policy = "(missing)"
         es.issues.append("No DMARC record: receivers can't tell how to handle spoofed mail")
-
-    if not dkim_selectors:
-        es.issues.append("No DKIM selector found among the common ones checked (may use another name)")
+    # DKIM: only common selector names can be guessed, so "none found" is not evidence of a
+    # weakness; the report lists the selectors that were found.
     return es
 
 

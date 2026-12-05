@@ -9,7 +9,7 @@ def test_spf_dmarc():
     assert es.spf_policy == "~all" and es.dmarc_policy == "none"
     assert any("softfail" in i for i in es.issues)
     assert any("p=none" in i for i in es.issues)
-    assert any("DKIM" in i for i in es.issues)
+    assert not any("DKIM" in i for i in es.issues)  # guessed selectors: absence is not a finding
 
     strict = email_sec.analyze(['v=spf1 -all'], ['v=DMARC1; p=reject'], ["google"])
     assert strict.spf_policy == "-all" and strict.dmarc_policy == "reject"
@@ -62,7 +62,7 @@ def test_takeover():
 
 def test_js_secrets_and_endpoints():
     js = '''
-    const AWS = "AKIAIOSFODNN7EXAMPLE";
+    const AWS = "AKIA4Q7ZJ2X9LMNB3K5T";
     var key = "AIzaSyA1234567890abcdefghijklmnopqrstuv";
     fetch("/api/v2/users/me");
     const u = "https://api.example.com/internal/secret";
@@ -92,3 +92,43 @@ def test_extract_script_srcs():
     assert "https://example.com/static/app.js" in srcs
     assert "https://example.com/b.js?v=2" in srcs
     assert all("other.com" not in s for s in srcs)
+
+
+# ---------------------------------------------------------------- regression tests (review fixes)
+def test_js_placeholders_in_double_quotes_and_doc_keys_ignored():
+    js = 'a={password: "changeme123456", api_key: "your_api_key_here_x"}; k="AKIAIOSFODNN7EXAMPLE"; s="x"; secret: "Xk29fjQ02mzP8sLw"'
+    found = jsanalyze.scan_js("https://example.com/a.js", js)
+    vals = " ".join(f.value for f in found if f.kind == "secret")
+    assert "changeme" not in vals and "your_api_key" not in vals and "EXAMPLE" not in vals
+    assert "Xk29fjQ02mzP8sLw" in vals
+
+
+def test_extract_script_srcs_filters_schemes_and_hosts():
+    html = ('<script src="/a.js?v=2"></script><script src="data:text/x.js"></script>'
+            '<script src="/m.mjs"></script><script src="https://cdn.evil.com/c.js"></script>'
+            '<script src="/page.html"></script>')
+    assert jsanalyze.extract_script_srcs(html, "https://a.example.com/") == [
+        "https://a.example.com/a.js?v=2", "https://a.example.com/m.mjs"]
+
+
+def test_spf_edge_cases():
+    def spf(txt):
+        return email_sec.analyze(txt, ["v=DMARC1; p=reject"], [])
+    bare = spf(["v=spf1 include:x all"])
+    assert bare.spf_policy == "+all" and any("+all" in i for i in bare.issues)
+    assert spf(["v=spf1 redirect=_spf.example.net"]).issues == []
+    assert any("permerror" in i for i in spf(["v=spf1 -all", "v=spf1 ~all"]).issues)
+    assert spf(["v=spf1 include:allmail.example ~all"]).spf_policy == "~all"
+    # DKIM selectors are guessed, so not finding one is not reported as a weakness
+    assert spf(["v=spf1 -all"]).issues == []
+
+
+def test_takeover_cname_patterns_are_anchored():
+    assert not takeover.is_candidate(["ns3.provider.net"])
+    assert not takeover.is_candidate(["github.io.attacker.example"])
+    assert takeover.is_candidate(["bucket.s3.amazonaws.com"])
+    assert takeover.is_candidate(["bucket.s3-website-us-east-1.amazonaws.com"])
+    assert takeover.is_candidate(["bucket.s3.eu-west-1.amazonaws.com."])
+    assert takeover.detect_takeover(["ns3.provider.net"], "", resolves=False) == ""
+    # a generic 404 on Read the Docs is not a takeover fingerprint
+    assert takeover.detect_takeover(["proj.readthedocs.io"], "404 Not Found", resolves=True) == ""

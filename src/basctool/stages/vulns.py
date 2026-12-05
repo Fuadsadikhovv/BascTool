@@ -62,17 +62,27 @@ async def run(ctx: Context) -> list[ServiceVuln]:
              "nothing to match against CVEs")
         return services
     info(f"Checking {len(services)} service version(s) against NVD")
+    if not ctx.cfg.api_keys.get("nvd") and len(services) > 5:
+        info(f"no NVD API key: lookups are paced to NVD's public limit (~{len(services) * 7}s)")
     client = CVEClient(ctx.net, ctx.cfg.api_keys.get("nvd"))
     with progress() as prog:
         task = prog.add_task("cve lookup", total=len(services))
 
         async def one(sv: ServiceVuln) -> None:
-            sv.cves = await client.lookup(sv.cpe)
-            if not sv.cves:
-                sv.note = "no CVEs matched this exact version (or NVD unreachable)"
+            found = await client.lookup(sv.cpe)
+            if found is None:
+                failed.append(sv)
+                sv.note = "NVD lookup failed (unreachable or rate limited) - not checked"
+            elif not found:
+                sv.note = "no CVEs matched this exact version"
+            sv.cves = found or []
             prog.advance(task)
 
-        await bounded_gather(services, one, limit=2)  # NVD is strict about rate
+        failed: list[ServiceVuln] = []
+        await bounded_gather(services, one, limit=2)  # CVEClient paces requests to NVD's limit
+    if failed:
+        warn(f"NVD lookup failed for {len(failed)} of {len(services)} service(s) - "
+             "check network access to services.nvd.nist.gov, or set an NVD API key")
 
     for sv in services:
         sv.note = sv.note or "version-based match - verify (a patched build may keep this version string)"

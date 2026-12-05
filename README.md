@@ -169,24 +169,32 @@ report's findings:
   [KEV](https://www.cisa.gov/known-exploited-vulnerabilities-catalog) catalog (known
   exploited → highlighted) and [EPSS](https://www.first.org/epss) exploit probability. Results
   are **version-based**: a back-ported distro fix can keep the upstream version string, so every
-  match is marked unconfirmed — verify before relying on it. An optional NVD API key (`nvd:` in
-  config or `BASCTOOL_NVD_KEY`) raises the rate limit.
+  match is marked unconfirmed — verify before relying on it. Without an NVD API key, requests
+  are paced to NVD's public limit (5 per 30 s, about 7 s per service). A free key (`nvd:` in
+  config or `BASCTOOL_NVD_KEY`) makes this ~10× faster. Services NVD could not be queried for are
+  reported as "not checked", never as "no CVEs".
 * **Subdomain takeover (`subs`).** In-scope names whose CNAME points at an unclaimed SaaS
   provider (GitHub Pages, Heroku, S3, Azure, Shopify, Fastly, …) are flagged when the live
   response carries that provider's "no such site" fingerprint or the target no longer resolves.
-* **Email security (`info`).** SPF, DMARC and common DKIM selectors are read from DNS and graded:
-  missing records, SPF `~all`/`?all` softfail, and DMARC `p=none` are reported as spoofing risk.
-* **DNS zone transfer (`info`).** Each authoritative nameserver is asked for an AXFR; a
+  The HTTP fingerprint request follows the normal scope gate; for names classified as
+  third-party, only the DNS-based dangling check runs (the provider is never contacted).
+* **Email security (`info`).** For targets with MX records or at a zone apex, SPF and DMARC are
+  read from DNS and graded: missing records, SPF `+all` / bare `all` / `?all` / `~all`, more than
+  one SPF record (permerror), and DMARC `p=none` or `pct<100` are reported as spoofing risk. DKIM
+  selectors found among common names are listed (not finding one is not reported as a weakness).
+* **DNS zone transfer (`info`).** Each authoritative nameserver (by its IP addresses) is asked for an AXFR; a
   nameserver that answers is a high-severity finding (the whole zone is exposed).
 * **HTTP security headers + CORS (`info`).** Missing/weak `Content-Security-Policy`,
   `Strict-Transport-Security`, `X-Frame-Options`, `X-Content-Type-Options`, `Referrer-Policy`,
   `Permissions-Policy`, and risky `Access-Control-Allow-Origin` (wildcard, or reflected with
   credentials) are listed.
 * **TLS grading (`info`).** Self-signed or expired certificates, certificates close to expiry,
-  weak enabled protocols (TLS 1.0/1.1) and hostname mismatches.
+  weak enabled protocols (TLS 1.0/1.1, probed with a legacy-capable client context) and hostname
+  mismatches.
 * **JavaScript analysis (`files`).** Same-site `.js` files (capped at 1 MB each, 40 files) are
   scanned for leaked secrets (AWS/Google/Slack/Stripe/GitHub/… key shapes, with
-  placeholder/example values ignored) and for referenced API endpoints.
+  placeholder and vendor-documentation values ignored) and for referenced API endpoints. HTML
+  returned for a `.js` URL (SPA catch-all routes) is skipped.
 * **Admin / login panel detection (`files`).** Common admin and login paths are probed and
   confirmed against per-path body signatures.
 

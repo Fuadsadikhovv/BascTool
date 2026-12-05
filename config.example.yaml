@@ -1,12 +1,16 @@
 # basctool example configuration. Copy to ./config.yaml (auto-loaded) or pass --config.
 # Precedence: defaults < this file < BASCTOOL_* environment variables < CLI flags.
 
-profile: normal      # quiet | normal | aggressive (sets the speed values below; explicit keys win)
-rate: 5              # max HTTP requests/second (global, all hosts)
-dns_rate: 20         # max DNS queries/second (resolution + brute force)
-concurrency: 5       # max concurrent HTTP requests
-scan_concurrency: 2  # max hosts port-scanned in parallel
-timeout: 10          # per-request timeout, seconds
+profile: normal      # quiet | normal | aggressive - sets rate, dns_rate, concurrency, scan_concurrency
+                     # and nmap timing/max_rate/max_retries.
+
+# Speed overrides. Leave these commented out so the profile above decides; any key you set
+# here wins over the profile (e.g. "profile: quiet" + "rate: 5" scans at 5 req/s).
+# rate: 5              # max HTTP requests/second (global, all hosts)
+# dns_rate: 20         # max DNS queries/second (resolution + brute force)
+# concurrency: 5       # max concurrent HTTP requests
+# scan_concurrency: 2  # max hosts port-scanned in parallel
+timeout: 10          # per-request timeout, seconds (not set by profiles)
 output_dir: results
 user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
 
@@ -14,15 +18,16 @@ user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML
 #        "full"    = all 65535 ports
 #        or an explicit spec such as "1-1024,8080" (exactly these ports, extra_ports ignored)
 ports: top1000
-extra_ports: [1080, 1433, 1521, 2049, 2375, 3000, 3306, 3389, 5432, 5601, 5900, 5985, 6379,
-              6443, 7001, 8000, 8008, 8080, 8081, 8443, 8888, 9000, 9090, 9200, 9443, 10000,
-              11211, 27017]
+# Extra ports added to top1000. The built-in default list (46 common service ports such as
+# 1883 MQTT, 5672 RabbitMQ, 9092 Kafka, 27017 MongoDB) is used when this is unset; setting it
+# REPLACES that list, so include everything you want.
+# extra_ports: [1080, 1433, 1521, 2049, 3306, 3389, 5432, 5900, 6379, 8080, 8443, 9200, 27017]
 
 nmap:
-  timing: T3          # T2 polite, T3 normal, T4 fast
+  # timing: T3        # T2 polite, T3 normal, T4 fast        (set by profile)
+  # max_rate: 100     # --max-rate packets/s, also used by the Python fallback scanner (set by profile)
+  # max_retries: 3    #                                      (set by profile)
   pn: false           # true = always -Pn; otherwise -Pn is retried automatically when a host looks down
-  max_rate: 100       # --max-rate packets/s (also used by the Python fallback scanner)
-  max_retries: 3
   host_timeout: 60m
   extra_args: []      # e.g. ["--version-light"]
 
