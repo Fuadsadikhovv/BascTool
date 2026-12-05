@@ -79,6 +79,17 @@ basctool example.com -s scope.txt --resume
 
 Exit codes: `0` ok, `2` bad input/config, `3` target not in scope, `130` interrupted.
 
+## Try it on scanme.nmap.org
+
+The Nmap Project lets anyone scan **scanme.nmap.org** (only that host) for testing. A ready
+scope file is in [`examples/scope-scanme.txt`](examples/scope-scanme.txt):
+
+```bash
+basctool scanme.nmap.org --scope examples/scope-scanme.txt --stages info,ports
+```
+
+Don't use `--brute` or the `files` stage against it. Keep it to a few scans a day.
+
 ## Scope file
 
 ```text
