@@ -5,22 +5,42 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
 from . import __version__
 from .config import Config
-from .console import collected_warnings, console, good, info, stage_header, warn
+from .console import alert, collected_warnings, console, info, is_verbose, stage_header, stage_progress, warn
 from .context import Context
 from .intel import DNSClient
 from .models import RunResult, Target
 from .net import Net
-from .report import json_report, markdown
+from .report import json_report, markdown, summary
 from .scope import Scope
 from .stages import STAGES
 from .target import safe_name
 
 STATE = "state.json"
+STAGE_TITLES = {"info": "Basic info", "ports": "Port scan", "subs": "Subdomains", "files": "Exposed files"}
+
+
+def stage_brief(r: RunResult, stage: str) -> str:
+    if stage == "info" and r.info:
+        d = r.info.dns
+        n = sum(map(len, (d.a, d.aaaa, d.cname, d.mx, d.ns, d.txt)))
+        web = sum(1 for fp in r.info.http if fp.status is not None)
+        return f"{n} DNS records, {web} web endpoint(s)"
+    if stage == "ports":
+        n = sum(len(h.ports) for h in r.hosts.values())
+        return f"{n} open port(s) on {len(r.hosts)} host(s)"
+    if stage == "subs" and r.subs:
+        ins = [s for s in r.subs.subdomains if s.in_scope]
+        return f"{len(ins)} in scope, {sum(bool(s.live_urls) for s in ins)} live"
+    if stage == "files":
+        hi = sum(1 for hf in r.files for f in hf.findings if f.severity in ("high", "medium"))
+        return f"{sum(len(hf.findings) for hf in r.files)} finding(s), {hi} high/medium"
+    return ""
 
 
 class ScopeViolation(RuntimeError):
@@ -79,7 +99,7 @@ async def run(cfg: Config, scope: Scope, target: Target, stages: list[str], brut
             info(f"Resuming {run_dir} (done: {', '.join(result.stages_done) or 'nothing'})")
             result.finished = None
         else:
-            warn("nothing to resume for this target; starting a new run")
+            alert("nothing to resume for this target; starting a new run")
     if result is None or run_dir is None:
         run_dir = new_run_dir(cfg, target)
         result = RunResult(target=target, started=now(), tool_version=__version__)
@@ -89,30 +109,39 @@ async def run(cfg: Config, scope: Scope, target: Target, stages: list[str], brut
     ctx = Context(cfg=cfg, scope=scope, net=net, dns=DNSClient(cfg), result=result,
                   brute=brute, wordlist=wordlist, stages=stages,
                   checkpoint=lambda: write_state(run_dir, result))
-    console.print(f"[bold]basctool {__version__}[/bold] target=[cyan]{target.host}[/cyan] "
-                  f"stages={','.join(stages)} brute={brute} rate={cfg.rate}/s "
-                  f"concurrency={cfg.concurrency} out={run_dir}")
+    mode = "all-assets" if cfg.all_assets else "scope-strict"
+    console.print(f"[bold magenta]basctool {__version__}[/bold magenta]  [bold]{target.host}[/bold]  "
+                  f"[dim]stages={','.join(stages)} brute={'on' if brute else 'off'} mode={mode} "
+                  f"ports={len(cfg.port_list())} nmap=-{cfg.nmap.timing} rate={cfg.rate}/s[/dim]")
+    if cfg.all_assets:
+        alert("all-assets mode: CDN / cloud / third-party hosts under your scope domains WILL be "
+              "scanned. Make sure your authorization covers them.")
+    todo = [s for s in STAGES if s in stages]
     try:
-        for stage in STAGES:
-            if stage not in stages:
-                continue
+        for i, stage in enumerate(todo, 1):
+            label = f"[{i}/{len(todo)}] {STAGE_TITLES[stage]}"
             if stage in result.stages_done:
-                info(f"stage '{stage}' already done - skipping")
+                console.print(f"[dim]{label} - already done (resumed)[/dim]")
                 continue
             stage_header(f"Stage: {stage}")
-            await _run_stage(ctx, stage)
+            started = time.monotonic()
+            with stage_progress(label):
+                await _run_stage(ctx, stage)
             result.stages_done.append(stage)
             ctx.checkpoint()
+            console.print(f"[green]✓[/green] {label} [dim]{time.monotonic() - started:.0f}s · "
+                          f"{stage_brief(result, stage)}[/dim]")
         result.finished = now()
     except (KeyboardInterrupt, asyncio.CancelledError):
-        warn("interrupted - partial results saved; re-run with --resume to continue")
+        alert("interrupted - partial results saved; re-run with --resume to continue")
     finally:
         await net.close()
         result.warnings = sorted(set(result.warnings) | set(collected_warnings()))
         write_state(run_dir, result)
         json_report.write(run_dir / "report.json", result)
         markdown.write(run_dir / "report.md", result)
-    good(f"Reports written to {run_dir}/report.json and report.md")
+    console.print()
+    summary.render(result, run_dir, console, verbose=is_verbose())
     return run_dir
 
 

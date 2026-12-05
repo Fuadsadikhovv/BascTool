@@ -42,6 +42,8 @@ class Context:
 
     async def decide(self, name: str) -> Decision:
         res = await self.resolve(name)
+        if self.cfg.all_assets:
+            return self.scope.decide(name, res.ips, set(), ignore_ip_ranges=True)
         return self.scope.decide(name, res.ips, res.third_party)
 
     async def may_http(self, name: str) -> tuple[bool, str]:
@@ -67,7 +69,11 @@ class Context:
         for ip in res.ips:
             if self.scope.ip_excluded(ip):
                 rejected[ip] = "excluded in scope file"
-            elif (self.scope.strict_ips or is_ip(name)) and not self.scope.ip_in_scope(ip):
+            elif is_ip(name) and not self.scope.ip_in_scope(ip):
+                rejected[ip] = "IP not in scope ranges"
+            elif self.cfg.all_assets:
+                ok.append(ip)
+            elif self.scope.strict_ips and not self.scope.ip_in_scope(ip):
                 rejected[ip] = "IP not in scope ranges"
             elif ip in res.third_party:
                 rejected[ip] = f"third-party/CDN ({res.third_party_reason})"

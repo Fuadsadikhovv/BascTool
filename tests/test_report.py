@@ -28,7 +28,7 @@ def sample() -> RunResult:
     ])
     r.files = [HostFiles(base_url="https://example.com/",
                          findings=[FileFinding(url="https://example.com/.git/HEAD", source="common-path",
-                                               status=200, size=23)])]
+                                               status=200, size=23, note="content signature matched")])]
     r.out_of_scope = ["cdn.example.com: resolves to third-party/CDN IP(s): 104.16.0.1"]
     return r
 
@@ -45,11 +45,30 @@ def test_roundtrip_for_resume(tmp_path):
 def test_markdown_render():
     md = markdown.render(sample())
     assert "# Recon report: example.com" in md
-    assert "Title: Home | Ex" in md
-    assert "| 443 | tcp | open | https | nginx |" in md
-    assert "**api.example.com** → 192.0.2.2" in md and "| 22 | tcp | open | ssh |" in md
-    assert "## Out of scope (not scanned)" in md and "cdn.example.com" in md
-    assert "/.git/HEAD" in md
+    assert "Home \\| Ex" in md  # pipes escaped inside tables
+    assert "| example.com | 192.0.2.1 | 443/tcp | https | nginx |" in md
+    assert "| api.example.com | 192.0.2.2 | 22/tcp | ssh |  |" in md
+    assert "| api.example.com | 192.0.2.2 | https://api.example.com/ | 22 |" in md
+    # results come before the appendix; out-of-scope hosts only in the appendix
+    main, _, appendix = md.partition("## Appendix")
+    assert "cdn.example.com" not in main and "cdn.example.com" in appendix
+    assert "🔴 High" in main and "/.git/HEAD" in main
+
+
+def test_console_summary_hides_out_of_scope():
+    from io import StringIO
+
+    from rich.console import Console
+
+    from basctool.report import summary
+    buf = StringIO()
+    summary.render(sample(), None, Console(file=buf, width=140, color_system=None))
+    out = buf.getvalue()
+    assert "Recon summary: example.com" in out
+    assert "443/tcp" in out and "22/tcp" in out and "api.example.com" in out
+    assert "HIGH" in out and "/.git/HEAD" in out
+    assert "cdn.example.com" not in out
+    assert "1 host(s) not scanned" in out
 
 
 def test_target_scope_gate():

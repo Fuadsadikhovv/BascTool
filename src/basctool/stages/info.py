@@ -15,7 +15,7 @@ from urllib.parse import urljoin, urlsplit
 
 import httpx
 
-from ..console import console, good, info, warn
+from ..console import alert, detail, good, info, warn
 from ..context import Context
 from ..fingerprints import detect_cdn_waf, detect_tech
 from ..models import DNSRecords, HTTPFingerprint, InfoResult, TLSInfo, WhoisInfo
@@ -382,8 +382,8 @@ async def run(ctx: Context) -> InfoResult:
         info("HTTP(S) fingerprint")
         out.http = await http_fingerprints(ctx, t.host, t.scheme, t.port, t.path)
     else:
-        warn(f"skipping HTTP fingerprint of {t.host}: {why}"
-             + (" (use --allow-cdn-http to permit)" if "third-party" in why else ""))
+        alert(f"{t.host}: web checks skipped - {why}"
+              + (" (use --all-assets or --allow-cdn-http)" if "third-party" in why else ""))
     _print(out)
     return out
 
@@ -401,29 +401,29 @@ def _print(out: InfoResult) -> None:
         if names:
             tbl.add_row(f"PTR {ip}", ", ".join(names))
     if tbl.row_count:
-        console.print(tbl)
+        detail(tbl)
     for w in [out.whois_domain, *out.whois_ips]:
         if w:
             bits = [f"{k}={v}" for k, v in (("registrar", w.registrar), ("org", w.org),
                     ("country", w.country), ("created", w.created), ("expires", w.expires),
                     ("asn", w.asn), ("asn_desc", w.asn_description), ("net", w.network)) if v]
-            console.print(f"  [bold]{w.query}[/bold] ({w.source}): " + ("; ".join(bits) or w.error or "-"))
+            detail(f"  [bold]{w.query}[/bold] ({w.source}): " + ("; ".join(bits) or w.error or "-"))
     for fp in out.http:
         if fp.error:
-            console.print(f"  {fp.url}: [red]{fp.error}[/red]")
+            detail(f"  {fp.url}: [red]{fp.error}[/red]")
             continue
         good(f"{fp.url} -> {fp.status} {fp.title or ''}")
         for label, v in (("server", fp.server), ("x-powered-by", fp.powered_by),
                          ("redirects", " | ".join(fp.redirects)), ("tech", ", ".join(fp.tech)),
                          ("cdn/waf", ", ".join(fp.cdn_waf)), ("cookies", ", ".join(fp.cookies))):
             if v:
-                console.print(f"      {label}: {v}")
+                detail(f"      {label}: {v}")
         if fp.tls:
             if fp.tls.error:
-                console.print(f"      tls: [red]{fp.tls.error}[/red]")
+                detail(f"      tls: [red]{fp.tls.error}[/red]")
             else:
-                console.print(f"      tls: {fp.tls.version} issuer={fp.tls.issuer} "
+                detail(f"      tls: {fp.tls.version} issuer={fp.tls.issuer} "
                               f"valid {fp.tls.not_before} -> {fp.tls.not_after}")
                 if fp.tls.sans:
-                    console.print(f"      SANs: {', '.join(fp.tls.sans[:20])}"
+                    detail(f"      SANs: {', '.join(fp.tls.sans[:20])}"
                                   + (" ..." if len(fp.tls.sans) > 20 else ""))

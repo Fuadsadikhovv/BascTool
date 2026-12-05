@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass, field, fields
+from functools import lru_cache
+from importlib import resources
 from pathlib import Path
 from typing import Any
 
@@ -24,11 +26,43 @@ COMMON_HIGH_PORTS = [
 
 @dataclass
 class NmapConfig:
-    timing: str = "T2"
-    pn: bool = False
-    max_rate: int | None = 50  # packets/s passed as --max-rate
-    host_timeout: str = "30m"
+    timing: str = "T3"
+    pn: bool = False  # always -Pn; otherwise -Pn is only retried when a host looks down
+    max_rate: int | None = 100  # packets/s passed as --max-rate
+    max_retries: int = 3
+    host_timeout: str = "60m"
     extra_args: list[str] = field(default_factory=list)
+
+
+# Speed / noise profiles. "normal" equals the dataclass defaults.
+PROFILES: dict[str, dict] = {
+    "quiet": {"rate": 2.0, "dns_rate": 10.0, "concurrency": 2, "scan_concurrency": 1,
+              "nmap": {"timing": "T2", "max_rate": 20, "max_retries": 2}},
+    "normal": {"rate": 5.0, "dns_rate": 20.0, "concurrency": 5, "scan_concurrency": 2,
+               "nmap": {"timing": "T3", "max_rate": 100, "max_retries": 3}},
+    "aggressive": {"rate": 20.0, "dns_rate": 50.0, "concurrency": 20, "scan_concurrency": 4,
+                   "nmap": {"timing": "T4", "max_rate": 1000, "max_retries": 2}},
+}
+
+
+@lru_cache(maxsize=1)
+def top_ports() -> tuple[int, ...]:
+    text = resources.files("basctool.data").joinpath("top-ports-tcp.txt").read_text()
+    return tuple(int(x) for x in text.split() if x.isdigit())
+
+
+def compress_ports(ports: list[int]) -> str:
+    """[1,2,3,5] -> '1-3,5' (keeps nmap command lines short)."""
+    ports = sorted(set(ports))
+    out: list[str] = []
+    i = 0
+    while i < len(ports):
+        j = i
+        while j + 1 < len(ports) and ports[j + 1] == ports[j] + 1:
+            j += 1
+        out.append(str(ports[i]) if i == j else f"{ports[i]}-{ports[j]}")
+        i = j + 1
+    return ",".join(out)
 
 
 @dataclass
@@ -40,9 +74,15 @@ class Config:
     timeout: float = 10.0  # per-request timeout (s)
     user_agent: str = DEFAULT_UA
     output_dir: str = "results"
-    ports: str = "1-1024"
+    # "top1000" = nmap's 1000 most common ports + 1-1024 + extra_ports (default),
+    # "full" = 1-65535, or an explicit spec such as "1-1024,8080".
+    ports: str = "top1000"
     extra_ports: list[int] = field(default_factory=lambda: list(COMMON_HIGH_PORTS))
     allow_cdn_http: bool = False  # allow HTTP probing of in-scope names fronted by CDNs
+    # all_assets: treat every host whose NAME is in scope as a target, even when it is served
+    # by a CDN / cloud / third party or sits outside listed IP ranges. Exclusions (!) still apply.
+    all_assets: bool = False
+    verbose: bool = False
     wordlist_subs: str | None = None
     wordlist_files: str | None = None
     max_archived_urls: int = 5000
@@ -52,19 +92,27 @@ class Config:
     api_keys: dict[str, str] = field(default_factory=dict)
     resolvers: list[str] = field(default_factory=list)
 
-    def port_spec(self) -> str:
-        extra = sorted({p for p in self.extra_ports if p > _max_port(self.ports)})
-        return ",".join([self.ports, *map(str, extra)]) if extra else self.ports
-
     def port_list(self) -> list[int]:
-        return sorted(set(expand_ports(self.port_spec())))
+        spec = self.ports.strip().lower()
+        if spec == "full":
+            return list(range(1, 65536))
+        if spec == "top1000":
+            base = set(top_ports()) | set(range(1, 1025))
+            return sorted(base | {p for p in self.extra_ports if 0 < p < 65536})
+        return sorted(set(expand_ports(self.ports)))  # explicit spec: exactly these ports
 
+    def port_spec(self) -> str:
+        return compress_ports(self.port_list())
 
-def _max_port(spec: str) -> int:
-    try:
-        return max(expand_ports(spec))
-    except ValueError:
-        return 0
+    def apply_profile(self, name: str) -> None:
+        if name not in PROFILES:
+            raise ValueError(f"unknown profile {name!r}; choose from {', '.join(PROFILES)}")
+        for key, value in PROFILES[name].items():
+            if key == "nmap":
+                for k, v in value.items():
+                    setattr(self.nmap, k, v)
+            else:
+                setattr(self, key, value)
 
 
 def expand_ports(spec: str) -> list[int]:
@@ -100,6 +148,8 @@ def load_config(path: str | Path | None = None) -> Config:
     elif Path("config.yaml").is_file():
         data = yaml.safe_load(Path("config.yaml").read_text(encoding="utf-8")) or {}
 
+    if data.get("profile"):
+        cfg.apply_profile(str(data["profile"]))
     simple = {f.name for f in fields(Config)} - {"nmap", "api_keys"}
     for key, value in data.items():
         if key in simple:

@@ -114,6 +114,7 @@ class Subdomain:
     scope_reason: str = ""
     live_urls: list[str] = field(default_factory=list)
     scan_ips: list[str] = field(default_factory=list)  # IPs whose HostScan applies
+    hosting: str = ""  # CDN / third-party hint (e.g. "CNAME -> Cloudflare")
 
 
 @dataclass
@@ -130,6 +131,7 @@ class FileFinding:
     size: int | None = None
     content_type: str | None = None
     note: str | None = None
+    severity: str = "info"  # high | medium | low | info
 
 
 @dataclass

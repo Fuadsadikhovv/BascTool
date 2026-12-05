@@ -75,3 +75,11 @@ def test_invalid_scope():
         Scope.parse("300.1.1.1/40\n")
     with pytest.raises(ScopeError):
         Scope.parse("bad_host!.com\n")
+
+
+def test_ignore_ip_ranges_still_honours_exclusions(scope):
+    d = scope.decide("api.example.com", ["8.8.8.8"], ignore_ip_ranges=True)
+    assert d.allowed
+    assert not scope.decide("api.example.com", ["203.0.113.5"], ignore_ip_ranges=True).allowed  # excluded IP
+    assert not scope.decide("legacy.example.com", ["8.8.8.8"], ignore_ip_ranges=True).allowed
+    assert not scope.decide("evil.com", ["8.8.8.8"], ignore_ip_ranges=True).allowed

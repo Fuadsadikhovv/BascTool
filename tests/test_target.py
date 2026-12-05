@@ -27,8 +27,28 @@ def test_bad_targets(raw):
 
 
 def test_port_spec():
-    cfg = Config(ports="1-1024", extra_ports=[22, 3306, 8080])
-    assert cfg.port_spec() == "1-1024,3306,8080"
-    assert len(cfg.port_list()) == 1026
+    cfg = Config(ports="1-1024,8080", extra_ports=[3306])
+    assert cfg.port_spec() == "1-1024,8080"  # explicit spec: extras not added
+    assert 3306 in Config(extra_ports=[3306, 65000]).port_list()  # top1000 profile adds extras
     with pytest.raises(ValueError):
         expand_ports("0-10")
+
+
+def test_port_profiles():
+    cfg = Config()
+    top = cfg.port_list()
+    assert len(top) > 1800 and {80, 443, 1723, 5060, 8080, 27017} <= set(top)
+    cfg.ports = "full"
+    assert len(cfg.port_list()) == 65535 and cfg.port_spec() == "1-65535"
+    from basctool.config import compress_ports
+    assert compress_ports([5, 1, 2, 3, 9, 10]) == "1-3,5,9-10"
+
+
+def test_speed_profiles():
+    cfg = Config()
+    cfg.apply_profile("aggressive")
+    assert cfg.nmap.timing == "T4" and cfg.rate == 20 and cfg.concurrency == 20
+    cfg.apply_profile("quiet")
+    assert cfg.nmap.timing == "T2" and cfg.rate == 2
+    with pytest.raises(ValueError):
+        cfg.apply_profile("insane")

@@ -124,11 +124,14 @@ class Scope:
             return True
         return any(addr in n for n in self.ex_networks)
 
-    def decide(self, name: str, ips: list[str], third_party: set[str] | None = None) -> Decision:
+    def decide(self, name: str, ips: list[str], third_party: set[str] | None = None,
+               ignore_ip_ranges: bool = False) -> Decision:
         """Decide whether a host (and which of its IPs) may be actively probed.
 
         `name` may itself be an IP. `third_party` is the set of IPs known to belong to a
         CDN / third-party provider; those are never returned in `allowed_ips`.
+        `ignore_ip_ranges` (all-assets mode) skips the strict IP-range check for names;
+        exclusions are always enforced.
         """
         third_party = third_party or set()
         if is_ip(name):
@@ -146,7 +149,7 @@ class Scope:
         excluded = [ip for ip in ips if self.ip_excluded(ip)]
         if excluded:
             return Decision(False, f"resolves to excluded IP(s): {', '.join(excluded)}")
-        if self.strict_ips:
+        if self.strict_ips and not ignore_ip_ranges:
             outside = [ip for ip in ips if not self.ip_in_scope(ip)]
             if outside:
                 return Decision(False, f"resolves outside in-scope ranges: {', '.join(outside)}")

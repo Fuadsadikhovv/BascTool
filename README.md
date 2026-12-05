@@ -6,7 +6,7 @@ stages against a domain, URL or IP and writes JSON and Markdown reports:
 | Stage | What it does |
 |---|---|
 | `info` | DNS (A, AAAA, CNAME, MX, NS, TXT), reverse DNS, WHOIS/RDAP for the domain and its IPs, HTTP(S) fingerprint (status, redirects, title, headers, cookies, tech), TLS certificate, CDN/WAF hints |
-| `ports` | TCP 1–1024 plus common high ports. Uses nmap `-sS -sV -T2` (`-sT` without root) and parses its XML output. Falls back to a rate-limited Python connect scan |
+| `ports` | nmap's 1000 most common TCP ports plus 1–1024 and extra high ports (~1900), or all 65535 with `--all-ports`. Uses nmap `-sS -sV` (`-sT` without root) and parses its XML output. Retries with `-Pn` when a host ignores ping. Falls back to a rate-limited Python connect scan |
 | `subs` | Passive sources (crt.sh, certificate SANs, subfinder, SecurityTrails/VirusTotal keys) plus optional DNS brute force with wildcard detection. Resolves each name, triages it against the scope, checks for live HTTP(S) and port-scans every in-scope subdomain, scanning each IP once |
 | `files` | Wayback CDX/gau historical URLs filtered to interesting extensions, robots.txt, sitemap.xml, security.txt, common sensitive paths, directory listings, and optional dir brute force (ffuf or built-in) with soft-404 detection |
 
@@ -71,24 +71,17 @@ basctool example.com -s scope.txt --resume
 | `--files-wordlist` | Dir/file brute-force wordlist |
 | `--resume` / `--run-dir DIR` | Resume the latest unfinished run or a specific run directory |
 | `--config/-c` | YAML config (`./config.yaml` is loaded automatically if present) |
-| `--rate`, `--dns-rate`, `--concurrency`, `--scan-concurrency`, `--timeout` | Throttling |
-| `--ports` | Base port spec (default `1-1024`). The curated high ports are always added |
+| `--profile/-p` | `quiet`, `normal` (default) or `aggressive` |
+| `--rate`, `--dns-rate`, `--concurrency`, `--scan-concurrency`, `--timeout` | Throttling (override the profile) |
+| `--ports` | `top1000` (default), `full`, or an exact spec like `22,80,443,8000-9000` |
+| `--all-ports` | All 65535 TCP ports |
+| `--all-assets` | Also scan CDN/cloud/third-party hosted hosts under your scope domains (see Modes) |
+| `--verbose/-v` | Show per-host details and notes live |
 | `--pn` | Pass `-Pn` to nmap |
 | `--allow-cdn-http` | Allow HTTP probing of in-scope names that sit behind a CDN (CDN IPs are still never port-scanned) |
 | `--output-dir` | Base results directory (default `results/`) |
 
 Exit codes: `0` ok, `2` bad input/config, `3` target not in scope, `130` interrupted.
-
-## Try it on scanme.nmap.org
-
-The Nmap Project lets anyone scan **scanme.nmap.org** (only that host) for testing. A ready
-scope file is in [`examples/scope-scanme.txt`](examples/scope-scanme.txt):
-
-```bash
-basctool scanme.nmap.org --scope examples/scope-scanme.txt --stages info,ports
-```
-
-Don't use `--brute` or the `files` stage against it. Keep it to a few scans a day.
 
 ## Scope file
 
@@ -112,7 +105,7 @@ Scope rules:
   Cloudflare's published IP ranges, and origin ASN names looked up over DNS from Team Cymru.
   Names that resolve to such IPs are listed as **out of scope** and get no port scan, no live
   check and no file checks. The main target behind a CDN keeps its passive DNS/WHOIS lookups.
-  HTTP probing of it needs `--allow-cdn-http`.
+  HTTP probing of it needs `--allow-cdn-http`. `--all-assets` lifts this rule entirely (see Modes).
 * Redirects are followed only while they stay in scope.
 
 ## Output
@@ -121,14 +114,16 @@ Scope rules:
 results/<target>_<YYYYmmdd-HHMMSS>/
   state.json    # checkpoint after every stage / host (used by --resume)
   report.json   # full structured result (dataclasses -> JSON)
-  report.md     # human-readable report
+  report.md     # summary → findings by severity → open ports → subdomains → DNS → details;
+                # not-scanned hosts, archived URLs and notes in a collapsed appendix
 ```
 
 ## Politeness and safety defaults
 
-* 5 HTTP requests/s and 20 DNS queries/s, applied globally. 5 concurrent requests, 2
-  concurrent host scans, 10 s timeouts.
-* nmap runs with `-T2 --max-rate 50 --host-timeout 30m`.
+* With the `normal` profile: 5 HTTP requests/s and 20 DNS queries/s, applied globally. 5
+  concurrent requests, 2 concurrent host scans, 10 s timeouts.
+* nmap runs with `-T3 --max-rate 100 --max-retries 3 --host-timeout 60m`. If a host hits the
+  timeout, the summary says its results are incomplete.
 * Stage 4 sends only `HEAD` requests. A `GET` is sent only to verify a content signature,
   check for soft-404s, or detect a directory listing. These GETs use `Range: bytes=0-511`
   and stop reading after 512 bytes, so file bodies are never downloaded. The only files read
@@ -167,6 +162,6 @@ src/basctool/
   net.py          rate limiter, httpx clients, bounded gather
   tools.py        external tool detection + subprocess helper
   stages/         info.py, ports.py, subs.py, files.py
-  report/         json_report.py, markdown.py
+  report/         common.py (shared facts), summary.py (console), markdown.py, json_report.py
   data/           built-in wordlists + sensitive path list
 ```

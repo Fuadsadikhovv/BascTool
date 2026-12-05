@@ -11,7 +11,7 @@ import xml.etree.ElementTree as ET
 
 from rich.table import Table
 
-from ..console import console, good, info, progress, warn
+from ..console import alert, detail, good, info, progress, warn
 from ..context import Context
 from ..models import HostScan, Port
 from ..net import RateLimiter, bounded_gather
@@ -31,14 +31,14 @@ def _duration_seconds(value: str) -> float:
     return n * {"ms": 0.001, "s": 1, "m": 60, "h": 3600}[unit]
 
 
-def build_nmap_args(ctx: Context, ip: str, root: bool) -> list[str]:
+def build_nmap_args(ctx: Context, ip: str, root: bool, force_pn: bool = False) -> list[str]:
     n = ctx.cfg.nmap
     args = ["nmap", "-sS" if root else "-sT", "-sV", f"-{n.timing.lstrip('-')}",
             "-p", ctx.cfg.port_spec(), "-oX", "-", "--open", "--reason",
-            "--host-timeout", n.host_timeout]
+            "--host-timeout", n.host_timeout, "--max-retries", str(n.max_retries)]
     if n.max_rate:
         args += ["--max-rate", str(n.max_rate)]
-    if n.pn:
+    if n.pn or force_pn:
         args.append("-Pn")
     if ipaddress.ip_address(ip).version == 6:
         args.append("-6")
@@ -58,6 +58,8 @@ def parse_nmap_xml(xml_text: str) -> list[HostScan]:
             continue
         status = h.find("status")
         hs = HostScan(ip=addr, status=status.get("state", "unknown") if status is not None else "unknown")
+        if h.get("timedout") == "true":
+            hs.error = "nmap host timeout reached - results incomplete (raise nmap.host_timeout)"
         hs.hostnames = [n.get("name") for n in h.findall("hostnames/hostname") if n.get("name")]
         for p in h.findall("ports/port"):
             state = p.find("state")
@@ -86,8 +88,16 @@ def _svc_name(svc) -> str | None:
 
 
 async def nmap_scan(ctx: Context, ip: str, nmap_path: str) -> HostScan:
+    hs = await _nmap_once(ctx, ip, nmap_path, force_pn=False)
+    # Many hosts drop ping probes; nmap then reports them down and scans nothing.
+    if not ctx.cfg.nmap.pn and hs.status == "down" and not hs.ports:
+        hs = await _nmap_once(ctx, ip, nmap_path, force_pn=True)
+    return hs
+
+
+async def _nmap_once(ctx: Context, ip: str, nmap_path: str, force_pn: bool) -> HostScan:
     root = is_root()
-    args = build_nmap_args(ctx, ip, root)
+    args = build_nmap_args(ctx, ip, root, force_pn)
     args[0] = nmap_path
     timeout = _duration_seconds(ctx.cfg.nmap.host_timeout) * 1.2 + 60
     res = await run_cmd(args, timeout=timeout)
@@ -102,8 +112,8 @@ async def nmap_scan(ctx: Context, ip: str, nmap_path: str) -> HostScan:
     except ET.ParseError as exc:
         return HostScan(ip=ip, scanner=scanner, status="unknown", error=f"bad nmap XML: {exc}")
     if not parsed:
-        hint = "" if ctx.cfg.nmap.pn else " (host seemed down; try --pn)"
-        return HostScan(ip=ip, scanner=scanner, status="down", error=f"no host in nmap output{hint}")
+        return HostScan(ip=ip, scanner=scanner, status="down",
+                        error=None if not (ctx.cfg.nmap.pn or force_pn) else "host did not respond")
     hs = parsed[0]
     hs.scanner = scanner
     return hs
@@ -188,7 +198,8 @@ async def run(ctx: Context) -> None:
         warn(f"not scanning {ip} ({t.host}): {why}")
         ctx.mark_out_of_scope(f"{ip} ({t.host}): {why}")
     if not ok:
-        warn(f"no in-scope IPs to port scan for {t.host}")
+        alert(f"{t.host}: port scan skipped - no in-scope IPs"
+              + (" (CDN/third-party; use --all-assets)" if any("third-party" in w for w in rejected.values()) else ""))
         return
     names = [] if t.kind == "ip" else [t.host]
     await scan_many(ctx, {ip: names for ip in ok})
@@ -199,7 +210,7 @@ def print_host(hs: HostScan) -> None:
     if hs.error:
         warn(f"{label}: {hs.error}")
     if not hs.ports:
-        console.print(f"  {label}: no open ports found [{hs.scanner}]")
+        detail(f"  {label}: no open ports found [{hs.scanner}]")
         return
     good(f"{label}: {len(hs.ports)} open port(s) [{hs.scanner}]")
     tbl = Table(show_edge=False, pad_edge=False)
@@ -208,4 +219,4 @@ def print_host(hs: HostScan) -> None:
     for p in hs.ports:
         tbl.add_row(str(p.port), p.protocol, p.state, p.service or "", p.product or "",
                     p.version or "", p.extrainfo or "")
-    console.print(tbl)
+    detail(tbl)

@@ -21,7 +21,7 @@ from urllib.parse import urljoin, urlsplit
 import httpx
 from rich.table import Table
 
-from ..console import console, good, info, progress, warn
+from ..console import detail, good, info, progress, warn
 from ..context import Context
 from ..models import FileFinding, HostFiles
 from ..net import bounded_gather
@@ -147,6 +147,53 @@ def load_dir_wordlist(path: str | None) -> list[str]:
             seen.add(w)
             out.append(w)
     return out
+
+
+# =========================================================================== severity
+HIGH_RX = re.compile(
+    r"/\.git/|/\.svn/|/\.hg/|/\.bzr/|/\.env|\.sql$|\.db$|\.sqlite3?$|\.mdb$|\.bak$|\.old$|\.orig$|"
+    r"\.swp$|backup|dump|\.zip$|\.tar$|\.tar\.gz$|\.tgz$|\.gz$|\.rar$|\.7z$|\.htpasswd|/\.ssh/|"
+    r"/\.aws/|id_rsa|heapdump|actuator/env|\.pem$|\.key$|\.p12$|\.pfx$|wp-config|\.ds_store|"
+    r"web\.config|appsettings|phpinfo|info\.php|\.npmrc|sftp\.json|/web-inf/",
+    re.I,
+)
+MEDIUM_RX = re.compile(
+    r"\.log$|error_log|config|\.conf$|\.cfg$|\.ini$|\.ya?ml$|swagger|openapi|api-docs|graphql|"
+    r"server-status|server-info|actuator|phpmyadmin|adminer|/admin|administrator|docker-compose|"
+    r"dockerfile|elmah|trace\.axd|\.htaccess|\.gitignore|composer\.|package\.json|\.idea/|"
+    r"crossdomain|clientaccesspolicy|\.csv$|\.xlsx?$",
+    re.I,
+)
+INFO_FILES = ("/robots.txt", "/sitemap.xml", "/security.txt", "/.well-known/security.txt")
+SEVERITY_ORDER = {"high": 0, "medium": 1, "low": 2, "info": 3}
+
+
+def classify(f: FileFinding) -> str:
+    """Rough triage so the important findings surface first."""
+    path = urlsplit(f.url).path
+    note = f.note or ""
+    if "DIRECTORY LISTING" in note:
+        return "high"
+    if f.source in ("robots", "sitemap", "security.txt") and path.lower().endswith(INFO_FILES):
+        return "info"
+    status = f.status or 0
+    sensitive_high = bool(HIGH_RX.search(path))
+    sensitive_med = bool(MEDIUM_RX.search(path))
+    if status in (200, 201, 204, 206):
+        if "signature not matched" in note:
+            return "low"
+        if sensitive_high:
+            return "high"
+        if sensitive_med:
+            return "medium"
+        return "high" if "signature matched" in note else "low"
+    if status in (401, 403):
+        return "low" if (sensitive_high or sensitive_med) else "info"
+    return "info"
+
+
+def sort_findings(findings: list[FileFinding]) -> list[FileFinding]:
+    return sorted(findings, key=lambda f: (SEVERITY_ORDER.get(f.severity, 9), f.url))
 
 
 # =========================================================================== soft-404
@@ -377,6 +424,9 @@ async def scan_host(ctx: Context, base: str, prog=None, task=None) -> HostFiles:
 
     if ctx.brute:
         hf.findings += [f for f in await dir_brute(ctx, base, baselines) if f.url not in seen]
+    for f in hf.findings:
+        f.severity = classify(f)
+    hf.findings = sort_findings(hf.findings)
     if prog is not None:
         prog.advance(task)
     return hf
@@ -446,4 +496,4 @@ def print_host(hf: HostFiles) -> None:
         for f in sorted(hf.findings, key=lambda x: (x.status or 0, x.url)):
             tbl.add_row(str(f.status or "-"), str(f.size or "-"), (f.content_type or "-")[:30], f.source,
                         f.url, f.note or "")
-        console.print(tbl)
+        detail(tbl)

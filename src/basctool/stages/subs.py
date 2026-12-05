@@ -12,7 +12,7 @@ from pathlib import Path
 import httpx
 from rich.table import Table
 
-from ..console import console, good, info, progress, warn
+from ..console import detail, good, info, progress, warn
 from ..context import Context
 from ..models import Subdomain, SubsResult
 from ..net import bounded_gather
@@ -239,7 +239,7 @@ async def enumerate_base(ctx: Context, base: str, out: SubsResult) -> dict[str, 
         sources["bruteforce"] = await brute_force(ctx, base, wildcard)
     for name, found in sources.items():
         if found:
-            console.print(f"    {name}: {len(found)}")
+            detail(f"    {name}: {len(found)}")
     return sources
 
 
@@ -259,8 +259,9 @@ async def run(ctx: Context) -> SubsResult:
 
     async def triage(name: str) -> Subdomain:
         res = await ctx.resolve(name)
-        sub = Subdomain(name=name, sources=sorted(names[name]), ips=res.ips, cnames=res.cnames)
-        d = ctx.scope.decide(name, res.ips, res.third_party)
+        sub = Subdomain(name=name, sources=sorted(names[name]), ips=res.ips, cnames=res.cnames,
+                        hosting=res.third_party_reason if res.third_party else "")
+        d = await ctx.decide(name)
         sub.in_scope, sub.scope_reason = d.allowed, d.reason
         if not d.allowed and d.reason != "does not resolve":
             ctx.mark_out_of_scope(f"{name}: {d.reason}")
@@ -302,7 +303,7 @@ async def run(ctx: Context) -> SubsResult:
 
 def print_subs(out: SubsResult) -> None:
     if not out.subdomains:
-        console.print("  no subdomains found")
+        detail("  no subdomains found")
         return
     tbl = Table(title=f"Subdomains ({len(out.subdomains)})", show_edge=False)
     for col in ("name", "IPs", "scope", "live", "sources"):
@@ -310,6 +311,6 @@ def print_subs(out: SubsResult) -> None:
     for s in out.subdomains:
         scope = "[green]in[/green]" if s.in_scope else f"[red]out[/red] ({s.scope_reason})"
         tbl.add_row(s.name, ", ".join(s.ips[:4]) or "-", scope, " ".join(s.live_urls) or "-", ",".join(s.sources))
-    console.print(tbl)
+    detail(tbl)
     good(f"{sum(s.in_scope for s in out.subdomains)} in scope, "
          f"{sum(bool(s.live_urls) for s in out.subdomains)} live")

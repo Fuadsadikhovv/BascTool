@@ -1,6 +1,7 @@
 # basctool example configuration. Copy to ./config.yaml (auto-loaded) or pass --config.
 # Precedence: defaults < this file < BASCTOOL_* environment variables < CLI flags.
 
+profile: normal      # quiet | normal | aggressive (sets the speed values below; explicit keys win)
 rate: 5              # max HTTP requests/second (global, all hosts)
 dns_rate: 20         # max DNS queries/second (resolution + brute force)
 concurrency: 5       # max concurrent HTTP requests
@@ -9,22 +10,31 @@ timeout: 10          # per-request timeout, seconds
 output_dir: results
 user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
 
-# Ports: base range plus curated high ports (only those above the base range are appended)
-ports: "1-1024"
+# Ports: "top1000" = nmap's 1000 most common ports + 1-1024 + extra_ports (default)
+#        "full"    = all 65535 ports
+#        or an explicit spec such as "1-1024,8080" (exactly these ports, extra_ports ignored)
+ports: top1000
 extra_ports: [1080, 1433, 1521, 2049, 2375, 3000, 3306, 3389, 5432, 5601, 5900, 5985, 6379,
               6443, 7001, 8000, 8008, 8080, 8081, 8443, 8888, 9000, 9090, 9200, 9443, 10000,
               11211, 27017]
 
 nmap:
-  timing: T2          # polite
-  pn: false           # true = -Pn (skip host discovery)
-  max_rate: 50        # --max-rate packets/s (also used by the Python fallback scanner)
-  host_timeout: 30m
+  timing: T3          # T2 polite, T3 normal, T4 fast
+  pn: false           # true = always -Pn; otherwise -Pn is retried automatically when a host looks down
+  max_rate: 100       # --max-rate packets/s (also used by the Python fallback scanner)
+  max_retries: 3
+  host_timeout: 60m
   extra_args: []      # e.g. ["--version-light"]
 
 # Scope safety: HTTP probing of in-scope names that are fronted by a CDN/third party.
 # Port scans of CDN/third-party IPs are never performed regardless of this setting.
 allow_cdn_http: false
+
+# All-assets mode: scan EVERY host under your scope domains, including CDN / cloud /
+# third-party hosted ones and IPs outside listed ranges. Exclusions (!) still apply.
+all_assets: false
+
+verbose: false       # print per-host details and notes live
 
 # Stage 4
 max_archived_urls: 5000     # Wayback CDX row limit per host

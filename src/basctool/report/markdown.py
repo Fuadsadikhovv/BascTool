@@ -1,10 +1,13 @@
-"""Markdown report renderer."""
+"""Markdown report: results first, everything that was skipped goes to a collapsed appendix."""
 
 from __future__ import annotations
 
 from pathlib import Path
 
-from ..models import HostScan, RunResult
+from ..models import RunResult
+from . import common
+
+SEV_ICON = {"high": "🔴 High", "medium": "🟠 Medium", "low": "🔵 Low", "info": "⚪ Info"}
 
 
 def _esc(v: object) -> str:
@@ -18,134 +21,149 @@ def _table(headers: list[str], rows: list[list[object]]) -> list[str]:
     return out
 
 
-def _ports(hs: HostScan) -> list[str]:
-    lines = [f"#### {hs.ip}" + (f" ({', '.join(hs.hostnames)})" if hs.hostnames else ""),
-             f"Scanner: `{hs.scanner}` · status: {hs.status or '-'}"]
-    if hs.error:
-        lines.append(f"> ⚠ {hs.error}")
-    if hs.ports:
-        lines += [""] + _table(["Port", "Proto", "State", "Service", "Product", "Version", "Extra"],
-                               [[p.port, p.protocol, p.state, p.service, p.product, p.version, p.extrainfo]
-                                for p in hs.ports])
-    else:
-        lines.append("No open ports found.")
-    return lines + [""]
+def _details(summary: str, body: list[str]) -> list[str]:
+    return [f"<details><summary>{summary}</summary>", ""] + body + ["", "</details>", ""]
 
 
 def render(r: RunResult) -> str:
     t = r.target
-    L: list[str] = [f"# Recon report: {t.host}", "",
-                    f"- Input: `{t.raw}` ({t.kind})",
-                    f"- Started: {r.started} · Finished: {r.finished or 'incomplete'}",
-                    f"- Stages: {', '.join(r.stages_done)} (requested: {', '.join(r.stages_requested)})",
-                    f"- Tool: basctool {r.tool_version}", ""]
+    ports = common.port_rows(r)
+    subs = common.in_scope_subs(r)
+    counts = common.severity_counts(r) if r.files else None
+    L: list[str] = [
+        f"# Recon report: {t.host}", "",
+        f"`{t.raw}` · {r.started} → {r.finished or 'incomplete'} · stages: {', '.join(r.stages_done) or '-'}"
+        f" · basctool {r.tool_version}", "",
+    ]
 
+    # ------------------------------------------------------------------ summary
+    L += ["## Summary", ""]
+    L += _table(["", ""], [[f"**{k}**", v] for k, v in common.overview(r)]) + [""]
+    bullets = []
     if r.info:
-        d = r.info.dns
-        L += ["## 1. Basic info", "", "### DNS", ""]
-        rows = [[k, v] for k, vals in (("A", d.a), ("AAAA", d.aaaa), ("CNAME", d.cname), ("MX", d.mx),
-                                       ("NS", d.ns), ("TXT", d.txt)) for v in vals]
-        rows += [[f"PTR {ip}", ", ".join(n)] for ip, n in d.ptr.items() if n]
-        L += (_table(["Type", "Value"], rows) if rows else ["No records."]) + [""]
+        bullets.append(f"**DNS records:** {len(common.dns_rows(r))}")
+    if r.hosts:
+        bullets.append(f"**Open ports:** {len(ports)} on {len({p.ip for p in ports})} host(s) "
+                       f"({len(r.hosts)} scanned)")
+    if r.subs:
+        bullets.append(f"**Subdomains in scope:** {len(subs)} ({sum(bool(s.live_urls) for s in subs)} with a website)")
+    if counts:
+        bullets.append(f"**File findings:** {counts['high']} high · {counts['medium']} medium · "
+                       f"{counts['low']} low · {counts['info']} info")
+    L += [f"- {b}" for b in bullets] + [""]
+
+    # ------------------------------------------------------------------ findings
+    if r.files:
+        fs = common.findings(r, include_info=False)
+        L += ["## Exposed files & paths", ""]
+        if fs:
+            L += _table(["Severity", "Status", "Size", "Content-Type", "URL", "Note", "Source"],
+                        [[SEV_ICON.get(f.severity, f.severity), f.status, f.size, f.content_type, f.url, f.note,
+                          f.source] for f in fs]) + [""]
+        else:
+            L += ["Nothing notable found.", ""]
+        info_rows = [f for f in common.findings(r, include_info=True) if f.severity == "info"]
+        extras = []
+        for hf in r.files:
+            if hf.robots_disallow:
+                extras.append(f"- **{hf.base_url} robots.txt:** " + ", ".join(f"`{p}`" for p in hf.robots_disallow[:50]))
+            if hf.sitemap_urls:
+                extras.append(f"- **{hf.base_url} sitemap:** {len(hf.sitemap_urls)} URL(s)")
+            if hf.security_txt:
+                extras.append(f"- **{hf.base_url} security.txt:** "
+                              + "; ".join(f"{k}: {', '.join(v)}" for k, v in hf.security_txt.items()))
+        if extras:
+            L += extras + [""]
+        if info_rows:
+            L += _details(f"{len(info_rows)} informational response(s)",
+                          _table(["Status", "URL", "Note", "Source"],
+                                 [[f.status, f.url, f.note, f.source] for f in info_rows]))
+
+    # ------------------------------------------------------------------ ports
+    if r.hosts:
+        L += ["## Open ports", ""]
+        if ports:
+            rows, last = [], None
+            for p in ports:
+                rows.append(["" if p.ip == last else p.host, "" if p.ip == last else p.ip,
+                             f"{p.port}/{p.proto}", p.service, p.version])
+                last = p.ip
+            L += _table(["Host", "IP", "Port", "Service", "Version"], rows) + [""]
+        else:
+            L += ["No open ports found.", ""]
+        scanners = sorted({h.scanner for h in r.hosts.values() if h.scanner})
+        L += [f"_Scanner: {', '.join(scanners) or '-'}_", ""]
+        errs = common.scan_errors(r)
+        if errs:
+            L += [f"> ⚠ {e}" for e in errs] + [""]
+
+    # ------------------------------------------------------------------ subdomains
+    if r.subs:
+        L += ["## Subdomains (in scope)", ""]
+        if r.subs.wildcard_ips:
+            L += [f"Wildcard DNS detected → {', '.join(r.subs.wildcard_ips)} (filtered)", ""]
+        if subs:
+            has_hosting = any(s.hosting for s in subs)
+            headers = ["Subdomain", "IPs", "Website", "Open ports"] + (["Hosting"] if has_hosting else []) + ["Sources"]
+            rows = []
+            for s in subs:
+                open_ports = sorted({p.port for ip in s.scan_ips if ip in r.hosts for p in r.hosts[ip].ports})
+                row = [s.name, ", ".join(s.ips), " ".join(s.live_urls) or "-",
+                       ", ".join(map(str, open_ports)) or "-"]
+                if has_hosting:
+                    row.append(s.hosting)
+                rows.append(row + [", ".join(s.sources)])
+            L += _table(headers, rows) + [""]
+        else:
+            L += ["None found.", ""]
+
+    # ------------------------------------------------------------------ DNS
+    dns = common.dns_rows(r)
+    if dns:
+        L += ["## DNS records", ""] + _table(["Type", "Value"], [[k, v] for k, v in dns]) + [""]
+
+    # ------------------------------------------------------------------ technical details
+    if r.info and (r.info.http or r.info.whois_domain or r.info.whois_ips):
+        L += ["## Technical details", ""]
         whois = [w for w in [r.info.whois_domain, *r.info.whois_ips] if w]
         if whois:
             L += ["### WHOIS / RDAP", ""]
-            L += _table(["Query", "Source", "Registrar", "Org", "Country", "Created", "Expires", "ASN", "Network",
-                         "Error"],
-                        [[w.query, w.source, w.registrar, w.org, w.country, w.created, w.expires,
-                          f"{w.asn or ''} {w.asn_description or ''}".strip(), w.network, w.error] for w in whois])
-            L.append("")
+            L += _table(["Query", "Registrar", "Org", "Country", "Created", "Expires", "ASN", "Network", "Error"],
+                        [[w.query, w.registrar, w.org, w.country, w.created, w.expires,
+                          f"{w.asn or ''} {w.asn_description or ''}".strip(), w.network, w.error]
+                         for w in whois]) + [""]
         for fp in r.info.http:
-            L += [f"### HTTP: {fp.url}", ""]
+            L += [f"### {fp.url}", ""]
             if fp.error:
-                L += [f"> ⚠ {fp.error}", ""]
+                L += [f"> {fp.error}", ""]
                 continue
-            L += [f"- Status: **{fp.status}** · final: {fp.final_url}",
-                  f"- Title: {fp.title or '-'}",
-                  f"- Server: {fp.server or '-'} · X-Powered-By: {fp.powered_by or '-'}",
-                  f"- Tech: {', '.join(fp.tech) or '-'}",
-                  f"- CDN/WAF: {', '.join(fp.cdn_waf) or '-'}",
-                  f"- Cookies: {', '.join(fp.cookies) or '-'}"]
-            if fp.redirects:
-                L.append(f"- Redirects: {' → '.join(fp.redirects)}")
+            rows = [["Status", f"{fp.status} → {fp.final_url}"], ["Title", fp.title],
+                    ["Server", fp.server], ["X-Powered-By", fp.powered_by], ["Tech", ", ".join(fp.tech)],
+                    ["CDN / WAF", ", ".join(fp.cdn_waf)], ["Cookies", ", ".join(fp.cookies)],
+                    ["Redirects", " → ".join(fp.redirects)]]
             if fp.tls:
                 if fp.tls.error:
-                    L.append(f"- TLS: error {fp.tls.error}")
+                    rows.append(["TLS", fp.tls.error])
                 else:
-                    L += [f"- TLS: {fp.tls.version} · subject `{fp.tls.subject}` · issuer `{fp.tls.issuer}`",
-                          f"- Validity: {fp.tls.not_before} → {fp.tls.not_after}",
-                          f"- SANs: {', '.join(fp.tls.sans) or '-'}"]
-            L.append("")
+                    rows += [["TLS", f"{fp.tls.version} · {fp.tls.not_before} → {fp.tls.not_after}"],
+                             ["Subject", fp.tls.subject], ["Issuer", fp.tls.issuer],
+                             ["SANs", ", ".join(fp.tls.sans)]]
+            L += _table(["", ""], [[k, v] for k, v in rows if v]) + [""]
 
-    target_ips = set()
-    if r.hosts:
-        L += ["## 2. Port & service scan", ""]
-        primary = [h for h in r.hosts.values() if t.host in h.hostnames or h.ip == t.host]
-        target_ips = {h.ip for h in primary}
-        for hs in primary:
-            L += _ports(hs)
-
-    if r.subs:
-        s = r.subs
-        L += ["## 3. Subdomains", ""]
-        if s.wildcard_ips:
-            L += [f"Wildcard DNS detected: {', '.join(s.wildcard_ips)}", ""]
-        inscope = [x for x in s.subdomains if x.in_scope]
-        out = [x for x in s.subdomains if not x.in_scope]
-        L += [f"{len(s.subdomains)} found · {len(inscope)} in scope · "
-              f"{sum(bool(x.live_urls) for x in s.subdomains)} live", ""]
-        if inscope:
-            L += ["### In scope", ""]
-            L += _table(["Name", "IPs", "CNAME", "Live", "Sources"],
-                        [[x.name, ", ".join(x.ips), ", ".join(x.cnames), " ".join(x.live_urls),
-                          ", ".join(x.sources)] for x in inscope]) + [""]
-        if out:
-            L += ["### Not scanned (out of scope / unresolved)", ""]
-            L += _table(["Name", "IPs", "Reason", "Sources"],
-                        [[x.name, ", ".join(x.ips), x.scope_reason, ", ".join(x.sources)] for x in out]) + [""]
-        per_sub = [x for x in inscope if x.scan_ips]
-        if per_sub and r.hosts:
-            L += ["### Per-subdomain port scans", ""]
-            shown: set[str] = set()
-            for x in per_sub:
-                L += [f"**{x.name}** → {', '.join(x.scan_ips)}", ""]
-                for ip in x.scan_ips:
-                    hs = r.hosts.get(ip)
-                    if hs and ip not in shown and ip not in target_ips:
-                        L += _ports(hs)
-                        shown.add(ip)
-                    elif hs:
-                        L += [f"_{ip}: see above_", ""]
-
-    if r.files:
-        L += ["## 4. Exposed files & archives", ""]
-        for hf in r.files:
-            L += [f"### {hf.base_url}", ""]
-            for e in hf.errors:
-                L.append(f"> ⚠ {e}")
-            if hf.robots_disallow:
-                L.append(f"- robots.txt paths: {', '.join(f'`{p}`' for p in hf.robots_disallow[:50])}")
-            if hf.sitemap_urls:
-                L.append(f"- sitemap URLs: {len(hf.sitemap_urls)}")
-            if hf.security_txt:
-                L.append("- security.txt: " + "; ".join(f"{k}: {', '.join(v)}" for k, v in hf.security_txt.items()))
-            L.append("")
-            if hf.findings:
-                L += _table(["Status", "Size", "Content-Type", "Source", "URL", "Note"],
-                            [[f.status, f.size, f.content_type, f.source, f.url, f.note]
-                             for f in sorted(hf.findings, key=lambda f: (f.status or 0, f.url))]) + [""]
-            else:
-                L += ["No findings.", ""]
-            if hf.archived:
-                L += [f"<details><summary>{len(hf.archived)} interesting archived URL(s)</summary>", ""]
-                L += _table(["URL", "Source", "Type", "Size", "Note"],
-                            [[a.url, a.source, a.content_type, a.size, a.note] for a in hf.archived[:500]])
-                L += ["", "</details>", ""]
-
-    if r.out_of_scope:
-        L += ["## Out of scope (not scanned)", ""] + [f"- {o}" for o in sorted(r.out_of_scope)] + [""]
+    # ------------------------------------------------------------------ appendix
+    skipped = common.not_scanned(r)
+    archived = [(hf.base_url, a) for hf in r.files for a in hf.archived]
+    if skipped or archived or r.warnings:
+        L += ["---", "", "## Appendix", ""]
+    if skipped:
+        L += _details(f"A. Not scanned: {len(skipped)} host(s) out of scope or unresolved",
+                      _table(["Host", "Reason"], [[n, why] for n, why in skipped]))
+    if archived:
+        L += _details(f"B. {len(archived)} interesting archived URL(s) (Wayback / gau)",
+                      _table(["URL", "Type", "Size", "Note"],
+                             [[a.url, a.content_type, a.size, a.note] for _, a in archived[:1000]]))
     if r.warnings:
-        L += ["## Warnings", ""] + [f"- {w}" for w in r.warnings] + [""]
+        L += _details(f"C. {len(r.warnings)} run note(s)", [f"- {w}" for w in r.warnings])
     return "\n".join(L)
 
 

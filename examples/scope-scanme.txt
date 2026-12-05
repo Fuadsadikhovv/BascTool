@@ -1,6 +1,0 @@
-# Nmap Project's official test host: https://nmap.org/book/legal-issues.html
-# Permission covers ONLY scanme.nmap.org - not nmap.org or other subdomains.
-# Be polite: a few scans per day, no brute force, no DoS.
-=scanme.nmap.org
-45.33.32.156
-2600:3c01::f03c:91ff:fe18:bb2f

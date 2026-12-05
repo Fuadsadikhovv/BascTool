@@ -10,7 +10,7 @@ import typer
 
 from . import __version__
 from .config import load_config
-from .console import console
+from .console import console, set_verbose
 from .runner import ScopeViolation, run
 from .scope import Scope, ScopeError
 from .stages import STAGES
@@ -55,7 +55,15 @@ def main(
     concurrency: Annotated[Optional[int], typer.Option(help="Max concurrent requests.")] = None,
     scan_concurrency: Annotated[Optional[int], typer.Option(help="Max concurrent host port scans.")] = None,
     timeout: Annotated[Optional[float], typer.Option(help="Per-request timeout in seconds.")] = None,
-    ports: Annotated[Optional[str], typer.Option(help="Base port spec (default 1-1024; common high ports are added).")] = None,
+    profile: Annotated[Optional[str], typer.Option("--profile", "-p", help="Speed/noise: quiet, normal "
+                       "(default) or aggressive.")] = None,
+    ports: Annotated[Optional[str], typer.Option(help="Ports: top1000 (default: nmap top 1000 + 1-1024 + common "
+                     "high ports), full, or a spec like 1-1024,8080.")] = None,
+    all_ports: Annotated[bool, typer.Option("--all-ports", help="Scan all 65535 TCP ports (same as --ports full).")] = False,
+    all_assets: Annotated[bool, typer.Option("--all-assets", help="Scan EVERY host under your scope domains, "
+                          "including CDN/cloud/third-party hosted ones and IPs outside listed ranges. "
+                          "Exclusions (!) still apply.")] = False,
+    verbose: Annotated[bool, typer.Option("--verbose", "-v", help="Print per-host details and notes live.")] = False,
     pn: Annotated[bool, typer.Option("--pn", help="Pass -Pn to nmap (skip host discovery).")] = False,
     allow_cdn_http: Annotated[bool, typer.Option("--allow-cdn-http", help="Allow HTTP probing of in-scope "
                               "names fronted by CDNs (never port scans).")] = False,
@@ -71,6 +79,12 @@ def main(
         console.print(f"[red]error:[/red] {exc}")
         raise typer.Exit(2)
 
+    if profile:
+        try:
+            cfg.apply_profile(profile.lower())
+        except ValueError as exc:
+            console.print(f"[red]error:[/red] {exc}")
+            raise typer.Exit(2)
     for name, value in (("rate", rate), ("dns_rate", dns_rate), ("concurrency", concurrency),
                         ("scan_concurrency", scan_concurrency), ("timeout", timeout), ("ports", ports)):
         if value is not None:
@@ -81,6 +95,12 @@ def main(
         cfg.nmap.pn = True
     if allow_cdn_http:
         cfg.allow_cdn_http = True
+    if all_ports:
+        cfg.ports = "full"
+    if all_assets:
+        cfg.all_assets = True
+    cfg.verbose = verbose or cfg.verbose
+    set_verbose(cfg.verbose)
     if files_wordlist:
         cfg.wordlist_files = str(files_wordlist)
     try:
