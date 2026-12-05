@@ -38,6 +38,8 @@ INTERESTING_SEGMENTS = ("/.git/", "/.svn/", "/.ds_store", "/.env", "/.hg/")
 TEXT_CAP = 262144  # robots/sitemap/security.txt read cap
 PEEK = 512
 FOUND_STATUSES = {200, 201, 204, 206, 301, 302, 303, 307, 308, 401, 403}
+# Statuses a WAF also uses for block pages: such hits are re-checked with a small GET.
+BLOCKABLE_STATUSES = {401, 403}
 INDEX_OF = re.compile(r"<title>\s*Index of /|<h1>\s*Index of /|Directory listing for /", re.I)
 
 
@@ -275,6 +277,11 @@ async def check_url(ctx: Context, url: str, source: str, baselines: list[Signatu
             resp, body = await ctx.net.head_or_peek(url)
             if resp.status_code == 200 and baselines and baselines[0].status == 200:
                 resp, body = await ctx.net.head_or_peek(url, peek=PEEK)  # need body for soft-404
+        if (resp.status_code in BLOCKABLE_STATUSES and not body
+                and not detect_waf(resp.status_code, resp.headers, b"")):
+            # A HEAD answer has no body, and WAF block pages are recognised by their body. Without
+            # this, block pages served part-way through a scan were reported as 403 findings.
+            resp, body = await ctx.net.head_or_peek(url, peek=PEEK)
     except httpx.HTTPError:
         return None
     if resp.status_code not in FOUND_STATUSES:
@@ -338,21 +345,29 @@ async def dir_brute(ctx: Context, base: str, baselines: list[Signature]) -> list
     words = load_dir_wordlist(ctx.cfg.wordlist_files
                               or (ctx.wordlist if "subs" not in ctx.stages else None))
     ffuf = which("ffuf", "using built-in async brute force")
-    if ffuf:
+    host = urlsplit(base).hostname or ""
+    if ffuf and ctx.net.monitor.state(host) != "blocked":
         with tempfile.TemporaryDirectory() as tmp:
             wl = Path(tmp) / "words.txt"
             wl.write_text("\n".join(words))
             outf = Path(tmp) / "out.json"
             args = [ffuf, "-u", base.rstrip("/") + "/FUZZ", "-w", str(wl), "-of", "json", "-o", str(outf),
                     "-rate", str(max(1, int(ctx.cfg.rate))), "-t", str(ctx.cfg.concurrency),
-                    "-timeout", str(int(ctx.cfg.timeout)), "-ac", "-s", "-noninteractive",
+                    "-timeout", str(int(ctx.cfg.timeout)), "-ac", "-sf", "-s", "-noninteractive",
                     "-mc", ",".join(map(str, sorted(FOUND_STATUSES))), "-H", f"User-Agent: {ctx.cfg.user_agent}"]
             res = await run_cmd(args, timeout=3600)
             if outf.is_file():
                 try:
-                    return parse_ffuf(json.loads(outf.read_text()))
+                    hits = parse_ffuf(json.loads(outf.read_text()))
                 except json.JSONDecodeError:
-                    pass
+                    hits = None
+                if hits is not None:
+                    # ffuf knows nothing about WAF block pages or our block monitor: re-check each
+                    # hit through check_url (WAF detection, soft-404, host pause) before reporting.
+                    checked = await bounded_gather(
+                        [h.url for h in hits], lambda u: check_url(ctx, u, "brute", baselines),
+                        ctx.cfg.concurrency)
+                    return [r for r in checked if isinstance(r, FileFinding)]
             warn(f"ffuf produced no usable output ({res.stderr.strip()[:120]}); falling back")
     urls = [urljoin(base, w) for w in words]
     results = await bounded_gather(urls, lambda u: check_url(ctx, u, "brute", baselines), ctx.cfg.concurrency)
