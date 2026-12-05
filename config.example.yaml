@@ -36,6 +36,11 @@ all_assets: false
 
 verbose: false       # print per-host details and notes live
 
+# When a firewall / WAF blocks a host: pause-host (stop contacting it, keep scanning others),
+# continue (only warn), stop (end the run cleanly; continue later with --resume)
+on_block: pause-host
+notify: false        # desktop notifications via notify-send on blocks and when the run ends
+
 # Stage 4
 max_archived_urls: 5000     # Wayback CDX row limit per host
 check_archived: true        # re-check interesting archived paths on the live host (HEAD)

@@ -113,6 +113,20 @@ def render(r: RunResult, run_dir: Path | None, console: Console, verbose: bool =
         if archived:
             console.print(f"  [dim]{archived} interesting archived URL(s) listed in the report[/dim]")
 
+    # ---------------------------------------------------------------- Blocking
+    blocks = common.block_rows(r)
+    if blocks:
+        t = Table(box=box.SIMPLE_HEAD, show_edge=False, pad_edge=False)
+        for col in ("Host", "Stage", "State", "Why", "What the tool did"):
+            t.add_column(col, overflow="fold")
+        colors = {"blocked": "bold red", "suspected": "yellow", "throttled": "cyan"}
+        for host, stage, state, why, action in blocks:
+            t.add_row(host, stage, Text(state.upper(), style=colors.get(state, "")), why, action)
+        console.print()
+        console.print(Panel(Group(t, Text(common.BLOCK_ADVICE, style="dim")),
+                            title="[bold red]⚠ Firewall / WAF blocking detected", border_style="red",
+                            box=box.ROUNDED))
+
     # ---------------------------------------------------------------- Footer
     skipped = common.not_scanned(r)
     footer = []

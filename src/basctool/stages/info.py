@@ -222,21 +222,7 @@ async def fetch_tls(ctx: Context, host: str, port: int, sni: str | None) -> TLSI
 
 
 async def _get_limited(ctx: Context, url: str) -> tuple[httpx.Response, bytes]:
-    async with ctx.net.sem:
-        await ctx.net.limiter.acquire()
-        req = ctx.net.target.build_request("GET", url)
-        resp = await ctx.net.target.send(req, stream=True)
-        body = b""
-        try:
-            ctype = resp.headers.get("content-type", "")
-            if "html" in ctype or "xml" in ctype or not ctype:
-                async for chunk in resp.aiter_bytes():
-                    body += chunk
-                    if len(body) >= MAX_BODY:
-                        break
-        finally:
-            await resp.aclose()
-        return resp, body[:MAX_BODY]
+    return await ctx.net.get_capped(url, MAX_BODY, text_only=True)
 
 
 async def fingerprint_url(ctx: Context, url: str) -> tuple[HTTPFingerprint, str]:

@@ -21,6 +21,7 @@ from urllib.parse import urljoin, urlsplit
 import httpx
 from rich.table import Table
 
+from ..blocking import detect_waf
 from ..console import detail, good, info, progress, warn
 from ..context import Context
 from ..models import FileFinding, HostFiles
@@ -278,6 +279,8 @@ async def check_url(ctx: Context, url: str, source: str, baselines: list[Signatu
         return None
     if resp.status_code not in FOUND_STATUSES:
         return None
+    if detect_waf(resp.status_code, resp.headers, body):
+        return None  # a WAF block/challenge page, not a real response from the application
     sig = make_signature(resp.status_code, resp.headers, body, path)
     if is_soft_404(sig, baselines):
         return None
@@ -360,6 +363,12 @@ async def scan_host(ctx: Context, base: str, prog=None, task=None) -> HostFiles:
     hf = HostFiles(base_url=base)
     host = urlsplit(base).hostname or ""
     baselines = await baseline(ctx, base)
+    statuses = {b.status for b in baselines}
+    if baselines and statuses <= {401, 403, 406, 429, 503}:
+        why = (f"every random path answers HTTP {'/'.join(map(str, sorted(statuses)))} - "
+               "a WAF/firewall is likely filtering; file checks on this host are unreliable")
+        hf.errors.append(why)
+        ctx.net.monitor.suspect(host, why)
 
     # robots.txt / sitemap.xml / security.txt
     r = await fetch_text(ctx, urljoin(base, "/robots.txt"))
@@ -424,6 +433,11 @@ async def scan_host(ctx: Context, base: str, prog=None, task=None) -> HostFiles:
 
     if ctx.brute:
         hf.findings += [f for f in await dir_brute(ctx, base, baselines) if f.url not in seen]
+    state = ctx.net.monitor.state(host)
+    if state == "blocked":
+        hf.errors.append("host blocked the scan part-way - file checks incomplete")
+    elif state == "throttled":
+        hf.errors.append("host rate-limited/challenged the scan - it was slowed down")
     for f in hf.findings:
         f.severity = classify(f)
     hf.findings = sort_findings(hf.findings)
@@ -477,6 +491,8 @@ async def run(ctx: Context) -> list[HostFiles]:
                 hf = await scan_host(ctx, base, prog, task)
             except Exception as exc:
                 hf = HostFiles(base_url=base, errors=[f"{type(exc).__name__}: {exc}"])
+            if ctx.net.monitor.stop_requested:
+                return  # incomplete because the run is stopping; --resume will redo this host
             ctx.result.files.append(hf)
             ctx.checkpoint()
             print_host(hf)

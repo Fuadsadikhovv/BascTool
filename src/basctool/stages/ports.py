@@ -61,6 +61,9 @@ def parse_nmap_xml(xml_text: str) -> list[HostScan]:
         if h.get("timedout") == "true":
             hs.error = "nmap host timeout reached - results incomplete (raise nmap.host_timeout)"
         hs.hostnames = [n.get("name") for n in h.findall("hostnames/hostname") if n.get("name")]
+        for ep in h.findall("ports/extraports"):
+            if ep.get("state") in ("filtered", "open|filtered"):
+                hs.filtered += int(ep.get("count", 0) or 0)
         for p in h.findall("ports/port"):
             state = p.find("state")
             svc = p.find("service")
@@ -73,6 +76,8 @@ def parse_nmap_xml(xml_text: str) -> list[HostScan]:
                 version=svc.get("version") if svc is not None else None,
                 extrainfo=svc.get("extrainfo") if svc is not None else None,
             ))
+        hs.filtered += sum(1 for p in hs.ports if p.state in ("filtered", "open|filtered"))
+        hs.ports = [p for p in hs.ports if p.state not in ("filtered", "closed")]
         hs.ports.sort(key=lambda x: (x.protocol, x.port))
         hosts.append(hs)
     return hosts
@@ -161,6 +166,10 @@ async def scan_ip(ctx: Context, ip: str, hostnames: list[str]) -> HostScan:
     nmap_path = which("nmap", "falling back to slower Python TCP connect scan (no versions)")
     hs = await nmap_scan(ctx, ip, nmap_path) if nmap_path else await connect_scan(ctx, ip)
     hs.hostnames = sorted(set(hs.hostnames) | set(hostnames))
+    total = len(ctx.cfg.port_list())
+    if hs.filtered >= max(10, total // 2):
+        hs.note = (f"firewall is filtering {hs.filtered} of {total} ports - some open ports may be hidden "
+                   "(try from another network/IP or ask the client)")
     return hs
 
 

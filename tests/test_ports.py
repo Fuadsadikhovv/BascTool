@@ -13,12 +13,12 @@ def test_parse_nmap_xml():
     h = hosts[0]
     assert h.status == "up"
     assert h.hostnames == ["www.example.com", "web1.example.com"]
-    assert [p.port for p in h.ports] == [22, 80, 443, 8443]
+    assert [p.port for p in h.ports] == [22, 80, 443]  # filtered 8443 is counted, not listed
+    assert h.filtered == 1021
     ssh = h.ports[0]
     assert (ssh.service, ssh.product, ssh.version, ssh.extrainfo) == (
         "ssh", "OpenSSH", "8.9p1 Ubuntu 3ubuntu0.6", "Ubuntu Linux; protocol 2.0")
     assert h.ports[2].service == "ssl/http"
-    assert h.ports[3].state == "filtered"
     assert hosts[1].status == "down" and hosts[1].ports == []
 
 

@@ -51,6 +51,11 @@ def render(r: RunResult) -> str:
         bullets.append(f"**File findings:** {counts['high']} high · {counts['medium']} medium · "
                        f"{counts['low']} low · {counts['info']} info")
     L += [f"- {b}" for b in bullets] + [""]
+    blocks = common.block_rows(r)
+    if blocks:
+        L += ["> [!WARNING]", "> **Firewall / WAF blocking detected** - some results are incomplete.", ""]
+        L += _table(["Host", "Stage", "State", "Why", "What the tool did"], [list(b) for b in blocks])
+        L += ["", f"_{common.BLOCK_ADVICE}_", ""]
 
     # ------------------------------------------------------------------ findings
     if r.files:

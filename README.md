@@ -77,6 +77,8 @@ basctool example.com -s scope.txt --resume
 | `--all-ports` | All 65535 TCP ports |
 | `--all-assets` | Also scan CDN/cloud/third-party hosted hosts under your scope domains (see Modes) |
 | `--verbose/-v` | Show per-host details and notes live |
+| `--on-block` | When a firewall/WAF blocks a host: `pause-host` (default), `continue`, `stop` |
+| `--notify` | Desktop notification (`notify-send`) on blocks and when the run ends |
 | `--pn` | Pass `-Pn` to nmap |
 | `--allow-cdn-http` | Allow HTTP probing of in-scope names that sit behind a CDN (CDN IPs are still never port-scanned) |
 | `--output-dir` | Base results directory (default `results/`) |
@@ -129,6 +131,28 @@ results/<target>_<YYYYmmdd-HHMMSS>/
   and stop reading after 512 bytes, so file bodies are never downloaded. The only files read
   in full (capped at 256 KB) are robots.txt, sitemap.xml and security.txt.
 * Cookie values are never stored, only names and flags.
+
+## When a firewall / WAF blocks you
+
+Every web request is watched per host. The tool recognises:
+- WAF block and challenge pages from Cloudflare, Akamai, Imperva, Sucuri, AWS WAF, F5,
+  ModSecurity, Wordfence, Barracuda, FortiWeb and DDoS-Guard,
+- HTTP 429 / `Retry-After`,
+- runs of dropped connections and timeouts.
+
+| State | When | What happens |
+|---|---|---|
+| 🐢 **throttled** | A 429, or 3+ block pages among the last 20 responses | That host is slowed down (backing off up to 10 s between requests). `Retry-After` is honoured |
+| ⛔ **blocked** | 8 block pages in a row after slowing down, or 10 dropped/timed-out connections in a row | `pause-host` (default): no more requests to that host, other hosts continue. `stop`: the whole run ends cleanly, continue later with `--resume`. `continue`: only warn |
+| ❓ **possible block** | Every random path on a host answers 403/406/429/503 | File results for that host are marked unreliable |
+
+You are told:
+- **live:** an alert line always prints, even without `-v`,
+- **at the end:** a red **Firewall / WAF blocking detected** panel in the summary and a warning at the top of `report.md`,
+- **optionally on the desktop:** with `--notify` (needs `notify-send`, package `libnotify-bin`).
+
+WAF block pages are never reported as findings. For nmap, when most ports come back
+*filtered*, the port table notes that a firewall may be hiding open ports.
 
 ## Configuration
 

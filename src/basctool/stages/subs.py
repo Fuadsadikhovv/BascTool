@@ -203,11 +203,7 @@ async def probe_live(ctx: Context, name: str) -> list[str]:
     for scheme in ("https", "http"):
         url = f"{scheme}://{name}/"
         try:
-            async with ctx.net.sem:
-                await ctx.net.limiter.acquire()
-                req = ctx.net.target.build_request("GET", url)
-                resp = await ctx.net.target.send(req, stream=True)
-                await resp.aclose()
+            await ctx.net.get_capped(url, 0)
             live.append(url)
         except httpx.HTTPError:
             continue

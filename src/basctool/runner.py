@@ -9,12 +9,12 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import __version__
+from . import __version__, notify
 from .config import Config
 from .console import alert, collected_warnings, console, info, is_verbose, stage_header, stage_progress, warn
 from .context import Context
 from .intel import DNSClient
-from .models import RunResult, Target
+from .models import BlockEvent, RunResult, Target
 from .net import Net
 from .report import json_report, markdown, summary
 from .scope import Scope
@@ -106,6 +106,17 @@ async def run(cfg: Config, scope: Scope, target: Target, stages: list[str], brut
     result.stages_requested = stages
 
     net = Net(cfg)
+
+    def on_block_event(ev: BlockEvent) -> None:
+        result.blocks.append(ev)
+        icon = {"throttled": "🐢 THROTTLED", "blocked": "⛔ BLOCKED", "suspected": "❓ POSSIBLE BLOCK"}[ev.state]
+        alert(f"{icon} {ev.host} [{ev.stage}]: {ev.reason} → {ev.action}")
+        notify.send(f"basctool: {ev.state} - {ev.host}", f"{ev.reason}\n{ev.action}", urgent=ev.state == "blocked")
+        write_state(run_dir, result)
+
+    net.monitor.on_event = on_block_event
+    if cfg.notify:
+        notify.enable()
     ctx = Context(cfg=cfg, scope=scope, net=net, dns=DNSClient(cfg), result=result,
                   brute=brute, wordlist=wordlist, stages=stages,
                   checkpoint=lambda: write_state(run_dir, result))
@@ -124,14 +135,20 @@ async def run(cfg: Config, scope: Scope, target: Target, stages: list[str], brut
                 console.print(f"[dim]{label} - already done (resumed)[/dim]")
                 continue
             stage_header(f"Stage: {stage}")
+            net.monitor.stage = stage
             started = time.monotonic()
             with stage_progress(label):
                 await _run_stage(ctx, stage)
+            if net.monitor.stop_requested:
+                alert(f"run stopped during '{stage}' because a host blocked us (--on-block stop). "
+                      f"Results so far are saved; continue later with --resume.")
+                break
             result.stages_done.append(stage)
             ctx.checkpoint()
             console.print(f"[green]✓[/green] {label} [dim]{time.monotonic() - started:.0f}s · "
                           f"{stage_brief(result, stage)}[/dim]")
-        result.finished = now()
+        else:
+            result.finished = now()
     except (KeyboardInterrupt, asyncio.CancelledError):
         alert("interrupted - partial results saved; re-run with --resume to continue")
     finally:
@@ -142,6 +159,10 @@ async def run(cfg: Config, scope: Scope, target: Target, stages: list[str], brut
         markdown.write(run_dir / "report.md", result)
     console.print()
     summary.render(result, run_dir, console, verbose=is_verbose())
+    blocked = sum(1 for b in result.blocks if b.state == "blocked")
+    notify.send("basctool finished" if result.finished else "basctool stopped",
+                f"{target.host}: " + ", ".join(stage_brief(result, s) for s in result.stages_done if stage_brief(result, s))
+                + (f" · {blocked} host(s) blocked us" if blocked else ""), urgent=bool(blocked))
     return run_dir
 
 

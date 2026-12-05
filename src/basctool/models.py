@@ -102,6 +102,8 @@ class HostScan:
     status: str = ""  # up | down | unknown
     ports: list[Port] = field(default_factory=list)
     error: str | None = None
+    filtered: int = 0  # ports nmap reported as filtered (firewall)
+    note: str | None = None
 
 
 @dataclass
@@ -146,6 +148,17 @@ class HostFiles:
 
 
 @dataclass
+class BlockEvent:
+    host: str
+    stage: str
+    state: str  # throttled | blocked | suspected
+    reason: str
+    action: str
+    time: str = ""
+    vendor: str | None = None
+
+
+@dataclass
 class RunResult:
     target: Target
     started: str
@@ -159,6 +172,7 @@ class RunResult:
     subs: SubsResult | None = None
     files: list[HostFiles] = field(default_factory=list)
     out_of_scope: list[str] = field(default_factory=list)
+    blocks: list[BlockEvent] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return dataclasses.asdict(self)

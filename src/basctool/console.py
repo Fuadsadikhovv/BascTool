@@ -9,6 +9,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 
 from rich.console import Console
+from rich.markup import escape
 from rich.progress import BarColumn, MofNCompleteColumn, Progress, SpinnerColumn, TextColumn, TimeElapsedColumn
 from rich.text import Text
 
@@ -30,12 +31,12 @@ def warn(msg: str) -> None:
     if msg not in _warnings:
         _warnings.append(msg)
     if _state["verbose"]:
-        console.print(f"[yellow]\\[!][/yellow] {msg}")
+        console.print(f"[yellow]\\[!][/yellow] {escape(msg)}")
 
 
 def alert(msg: str) -> None:
     """Always printed (things the operator must see now)."""
-    console.print(f"[bold yellow]\\[!][/bold yellow] {msg}")
+    console.print(f"[bold yellow]\\[!][/bold yellow] {escape(msg)}")
 
 
 def info(msg: str) -> None:

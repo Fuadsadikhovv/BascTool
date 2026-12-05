@@ -101,7 +101,28 @@ def port_rows(r: RunResult) -> list[PortRow]:
 
 
 def scan_errors(r: RunResult) -> list[str]:
-    return [f"{ip}: {hs.error}" for ip, hs in sorted(r.hosts.items()) if hs.error]
+    out = []
+    for ip, hs in sorted(r.hosts.items()):
+        out += [f"{ip}: {msg}" for msg in (hs.error, hs.note) if msg]
+    return out
+
+
+def block_rows(r: RunResult) -> list[tuple[str, str, str, str, str]]:
+    """(host, stage, state, reason, action): the latest event per host+stage, worst first."""
+    order = {"blocked": 0, "suspected": 1, "throttled": 2}
+    latest: dict[tuple[str, str], object] = {}
+    for b in r.blocks:
+        key = (b.host, b.stage)
+        prev = latest.get(key)
+        if prev is None or order.get(b.state, 9) <= order.get(prev.state, 9):
+            latest[key] = b
+    rows = sorted(latest.values(), key=lambda b: (order.get(b.state, 9), b.host))
+    return [(b.host, b.stage, b.state, b.reason, b.action) for b in rows]
+
+
+BLOCK_ADVICE = ("Re-run later with --resume and --profile quiet, scan from another IP, or ask the "
+                "client to allow-list your scanner IP. Hosts marked 'blocked' were paused, so their "
+                "results are incomplete.")
 
 
 def in_scope_subs(r: RunResult) -> list[Subdomain]:

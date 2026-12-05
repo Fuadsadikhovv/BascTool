@@ -64,6 +64,11 @@ def main(
                           "including CDN/cloud/third-party hosted ones and IPs outside listed ranges. "
                           "Exclusions (!) still apply.")] = False,
     verbose: Annotated[bool, typer.Option("--verbose", "-v", help="Print per-host details and notes live.")] = False,
+    on_block: Annotated[Optional[str], typer.Option("--on-block", help="When a firewall/WAF blocks a host: "
+                        "pause-host (default: stop contacting that host), continue (only warn), "
+                        "stop (end the run, resume later).")] = None,
+    notify: Annotated[bool, typer.Option("--notify", help="Desktop notification (notify-send) on blocks "
+                      "and when the run ends.")] = False,
     pn: Annotated[bool, typer.Option("--pn", help="Pass -Pn to nmap (skip host discovery).")] = False,
     allow_cdn_http: Annotated[bool, typer.Option("--allow-cdn-http", help="Allow HTTP probing of in-scope "
                               "names fronted by CDNs (never port scans).")] = False,
@@ -99,6 +104,13 @@ def main(
         cfg.ports = "full"
     if all_assets:
         cfg.all_assets = True
+    if on_block:
+        if on_block not in ("pause-host", "continue", "stop"):
+            console.print("[red]error:[/red] --on-block must be pause-host, continue or stop")
+            raise typer.Exit(2)
+        cfg.on_block = on_block
+    if notify:
+        cfg.notify = True
     cfg.verbose = verbose or cfg.verbose
     set_verbose(cfg.verbose)
     if files_wordlist:

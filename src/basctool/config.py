@@ -83,6 +83,8 @@ class Config:
     # by a CDN / cloud / third party or sits outside listed IP ranges. Exclusions (!) still apply.
     all_assets: bool = False
     verbose: bool = False
+    on_block: str = "pause-host"  # pause-host | continue | stop  (when a firewall/WAF blocks us)
+    notify: bool = False  # desktop notifications (notify-send) on blocks and when the run ends
     wordlist_subs: str | None = None
     wordlist_files: str | None = None
     max_archived_urls: int = 5000

@@ -6,9 +6,11 @@ import asyncio
 import time
 from collections.abc import Awaitable, Callable, Iterable
 from typing import TypeVar
+from urllib.parse import urlsplit
 
 import httpx
 
+from .blocking import BlockMonitor
 from .config import Config
 
 T = TypeVar("T")
@@ -40,6 +42,7 @@ class Net:
 
     def __init__(self, cfg: Config):
         self.cfg = cfg
+        self.monitor = BlockMonitor(cfg.rate, cfg.on_block)
         self.limiter = RateLimiter(cfg.rate)
         self.sem = asyncio.Semaphore(max(1, cfg.concurrency))
         headers = {"User-Agent": cfg.user_agent, "Accept": "*/*"}
@@ -67,27 +70,57 @@ class Net:
     async def head_or_peek(self, url: str, peek: int = 0) -> tuple[httpx.Response, bytes]:
         """HEAD a target URL; if `peek` > 0 or HEAD is refused, GET and read at most `peek`
         bytes of the body (never the whole file)."""
-        async with self.sem:
-            await self.limiter.acquire()
-            if not peek:
-                resp = await self.target.head(url)
-                if resp.status_code not in (405, 501):
-                    return resp, b""
-            await self.limiter.acquire()
-            headers = {"Range": f"bytes=0-{peek - 1}"} if peek else {}
-            req = self.target.build_request("GET", url, headers=headers)
-            resp = await self.target.send(req, stream=True)
-            _normalize_partial(resp)
-            body = b""
-            try:
-                if peek:
-                    async for chunk in resp.aiter_bytes():
-                        body += chunk
-                        if len(body) >= peek:
-                            break
-            finally:
-                await resp.aclose()
-            return resp, body[:peek] if peek else b""
+        host = urlsplit(url).hostname or ""
+        await self.monitor.before(host)
+        try:
+            async with self.sem:
+                await self.limiter.acquire()
+                if not peek:
+                    resp = await self.target.head(url)
+                    self.monitor.observe_response(host, resp.status_code, resp.headers)
+                    if resp.status_code not in (405, 501):
+                        return resp, b""
+                await self.limiter.acquire()
+                headers = {"Range": f"bytes=0-{peek - 1}"} if peek else {}
+                resp, body = await self._stream(url, headers, peek, text_only=False)
+                return resp, body
+        except httpx.HTTPError as exc:
+            self.monitor.observe_error(host, exc)
+            raise
+
+    async def get_capped(self, url: str, max_bytes: int, text_only: bool = True) -> tuple[httpx.Response, bytes]:
+        """GET a target URL reading at most `max_bytes` (only for HTML/XML/text when text_only)."""
+        host = urlsplit(url).hostname or ""
+        await self.monitor.before(host)
+        try:
+            async with self.sem:
+                await self.limiter.acquire()
+                return await self._stream(url, {}, max_bytes, text_only)
+        except httpx.HTTPError as exc:
+            self.monitor.observe_error(host, exc)
+            raise
+
+    async def _stream(self, url: str, headers: dict, max_bytes: int, text_only: bool) -> tuple[httpx.Response, bytes]:
+        req = self.target.build_request("GET", url, headers=headers)
+        resp = await self.target.send(req, stream=True)
+        _normalize_partial(resp)
+        body = b""
+        try:
+            ctype = resp.headers.get("content-type", "")
+            readable = not text_only or not ctype or any(t in ctype for t in ("html", "xml", "text"))
+            # Always read a little of error pages so WAF block pages can be recognised.
+            limit = max_bytes if readable else 0
+            if resp.status_code >= 400:
+                limit = max(limit, 2048)
+            if limit:
+                async for chunk in resp.aiter_bytes():
+                    body += chunk
+                    if len(body) >= limit:
+                        break
+        finally:
+            await resp.aclose()
+        self.monitor.observe_response(urlsplit(url).hostname or "", resp.status_code, resp.headers, body)
+        return resp, body[:max_bytes] if max_bytes else b""
 
 
 def _normalize_partial(resp: httpx.Response) -> None:
