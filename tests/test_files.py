@@ -1,4 +1,6 @@
 import asyncio
+import json
+from pathlib import Path
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -159,3 +161,80 @@ async def test_ranged_peek_reports_full_size(make_ctx):
     await ctx.net.close()
     assert route.calls[0].request.headers["range"] == "bytes=0-511"
     assert (f.status, f.size, f.note) == (200, 9000, "content signature matched")
+
+
+# --------------------------------------------------------------------------- WAF mid-scan
+CF_HEADERS = {"server": "cloudflare", "cf-ray": "8a1b-FRA", "content-type": "text/html"}
+CF_BLOCK = b"<html><title>Attention Required! | Cloudflare</title>Sorry, you have been blocked.</html>"
+
+
+@respx.mock
+async def test_head_403_block_page_is_not_a_finding(make_ctx):
+    """A WAF that starts blocking mid-scan answers HEAD with a bodiless 403. That must be
+    re-checked with a small GET and dropped, not reported as an existing file."""
+    ctx = make_ctx()
+    respx.head("https://example.com/dump.sql").mock(return_value=httpx.Response(403, headers=CF_HEADERS))
+    get = respx.get("https://example.com/dump.sql").mock(
+        return_value=httpx.Response(403, headers=CF_HEADERS, content=CF_BLOCK))
+    f = await files.check_url(ctx, "https://example.com/dump.sql", "common-path", [])
+    await ctx.net.close()
+    assert f is None
+    assert get.calls[0].request.headers["range"] == "bytes=0-511"   # still never a full download
+
+
+@respx.mock
+async def test_head_403_from_the_application_is_still_reported(make_ctx):
+    ctx = make_ctx()
+    respx.head("https://example.com/admin/").mock(return_value=httpx.Response(403))
+    respx.get("https://example.com/admin/").mock(
+        return_value=httpx.Response(403, headers={"content-type": "text/html"}, content=b"Forbidden"))
+    respx.head("https://example.com/private.log").mock(return_value=httpx.Response(403))
+    respx.get("https://example.com/private.log").mock(
+        return_value=httpx.Response(403, headers={"content-type": "text/html"}, content=b"Forbidden"))
+    f = await files.check_url(ctx, "https://example.com/private.log", "common-path", [])
+    await ctx.net.close()
+    assert f is not None and f.status == 403
+
+
+@respx.mock
+async def test_ffuf_hits_are_rechecked_for_waf_pages(make_ctx, monkeypatch, tmp_path):
+    ctx = make_ctx()
+    monkeypatch.setattr(files, "which", lambda name, why="": "/usr/bin/ffuf")
+    seen_args = []
+
+    async def fake_run_cmd(args, timeout=None):
+        seen_args.extend(args)
+        out = args[args.index("-o") + 1]
+        Path(out).write_text(json.dumps({"results": [
+            {"url": "https://example.com/real.bak", "status": 200, "length": 10},
+            {"url": "https://example.com/blocked.bak", "status": 403, "length": 90}]}))
+
+        class R:
+            stderr = ""
+        return R()
+    monkeypatch.setattr(files, "run_cmd", fake_run_cmd)
+    respx.head("https://example.com/real.bak").mock(return_value=httpx.Response(200, headers={"content-length": "10"}))
+    respx.head("https://example.com/blocked.bak").mock(return_value=httpx.Response(403, headers=CF_HEADERS))
+    respx.get("https://example.com/blocked.bak").mock(
+        return_value=httpx.Response(403, headers=CF_HEADERS, content=CF_BLOCK))
+    out = await files.dir_brute(ctx, "https://example.com/", [])
+    await ctx.net.close()
+    assert [f.url for f in out] == ["https://example.com/real.bak"]
+    assert "-sf" in seen_args   # ffuf stops itself when nearly everything is 403
+
+
+async def test_ffuf_not_started_for_a_blocked_host(make_ctx, monkeypatch):
+    ctx = make_ctx()
+    monkeypatch.setattr(files, "which", lambda name, why="": "/usr/bin/ffuf")
+    called = []
+
+    async def fake_run_cmd(args, timeout=None):
+        called.append(args)
+    monkeypatch.setattr(files, "run_cmd", fake_run_cmd)
+    monkeypatch.setattr(ctx.net.monitor, "state", lambda host: "blocked")
+    async def no_brute(urls, fn, limit):
+        return []
+    monkeypatch.setattr(files, "bounded_gather", no_brute)
+    await files.dir_brute(ctx, "https://example.com/", [])
+    await ctx.net.close()
+    assert called == []
