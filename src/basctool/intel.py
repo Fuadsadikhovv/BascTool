@@ -93,18 +93,35 @@ class DNSClient:
         return await self.query(rev, "PTR")
 
     async def zone_transfer(self, domain: str, nameserver: str, timeout: float = 10.0) -> tuple[str, int]:
-        """Attempt an AXFR. Returns (status, record_count): status is vulnerable|refused|error."""
-        def _xfr() -> int:
-            z = dns.zone.from_xfr(dns.query.xfr(nameserver, domain, timeout=timeout, lifetime=timeout))
-            return sum(1 for _ in z.nodes)
+        """Attempt an AXFR. Returns (status, record_count): status is vulnerable|refused|error.
 
+        dnspython's xfr() needs an IP address, so the nameserver name is resolved first and
+        each of its addresses is tried until one gives a definite answer.
+        """
         try:
-            count = await asyncio.wait_for(asyncio.to_thread(_xfr), timeout=timeout + 5)
-            return "vulnerable", count
-        except (dns.xfr.TransferError, dns.exception.FormError, dns.query.BadResponse):
-            return "refused", 0
-        except (OSError, asyncio.TimeoutError, dns.exception.DNSException, EOFError):
+            ipaddress.ip_address(nameserver)
+            addrs = [nameserver]
+        except ValueError:
+            addrs = await self.query(nameserver, "A") + await self.query(nameserver, "AAAA")
+        if not addrs:
             return "error", 0
+
+        def _xfr(addr: str) -> int:
+            z = dns.zone.from_xfr(dns.query.xfr(addr, domain, timeout=timeout, lifetime=timeout))
+            return sum(len(rds) for node in z.nodes.values() for rds in node)
+
+        status = "error"
+        for addr in addrs[:4]:
+            await self.limiter.acquire()
+            try:
+                count = await asyncio.wait_for(asyncio.to_thread(_xfr, addr), timeout=timeout + 5)
+                return "vulnerable", count
+            except (dns.xfr.TransferError, dns.exception.FormError, dns.query.BadResponse,
+                    dns.zone.NoSOA, dns.zone.NoNS):
+                status = "refused"
+            except (OSError, ValueError, EOFError, asyncio.TimeoutError, dns.exception.DNSException):
+                pass  # unreachable / reset: try the next address
+        return status, 0
 
     async def asn(self, ip: str) -> ASNInfo:
         """Origin ASN via Team Cymru's DNS interface (cheap, no HTTP)."""

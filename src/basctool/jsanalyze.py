@@ -47,9 +47,16 @@ def _same_site(host: str, base_host: str) -> bool:
     return host.split(".")[-2:] == base_host.split(".")[-2:]
 
 
+_QUOTED = re.compile(r"""['"]([^'"]*)['"]\s*$""")
+
+
 def _looks_bogus(value: str) -> bool:
-    inner = value.split("'")[-2] if "'" in value else value
-    return bool(_IGNORE.match(inner.strip("'\"")))
+    """True for placeholder values such as password = "changeme123" or api_key: 'your_key'."""
+    m = _QUOTED.search(value)
+    inner = m.group(1) if m else value
+    if inner.upper().endswith("EXAMPLE"):  # vendor documentation keys, e.g. AKIAIOSFODNN7EXAMPLE
+        return True
+    return bool(_IGNORE.match(inner.strip()))
 
 
 def scan_js(js_url: str, text: str, same_host_only: bool = True) -> list[JSFinding]:
@@ -96,9 +103,9 @@ def extract_script_srcs(html: str, base_url: str, same_host_only: bool = True) -
     out: list[str] = []
     for s in srcs:
         full = urljoin(base_url, s)
-        if not full.startswith(("http://", "https://")) or not full.endswith((".js",)) and ".js?" not in full:
-            if not full.endswith(".js"):
-                continue
+        parts = urlsplit(full)
+        if parts.scheme not in ("http", "https") or not parts.path.lower().endswith((".js", ".mjs")):
+            continue
         if same_host_only and (urlsplit(full).hostname or "") != base_host:
             continue
         if full not in out:

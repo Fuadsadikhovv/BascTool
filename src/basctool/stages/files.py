@@ -387,8 +387,12 @@ async def analyze_scripts(ctx: Context, base: str) -> list[JSFinding]:
             r, b = await ctx.net.get_capped(js_url, JS_CAP, text_only=False)
         except httpx.HTTPError:
             return
-        if r.status_code == 200 and b:
-            out.extend(scan_js(js_url, b.decode("latin-1", errors="replace")))
+        if r.status_code != 200 or not b:
+            return
+        head = b[:512].lstrip().lower()
+        if "html" in r.headers.get("content-type", "").lower() or head.startswith((b"<!doctype", b"<html")):
+            return  # SPA catch-all / soft-404 page, not JavaScript
+        out.extend(scan_js(js_url, b.decode("utf-8", errors="replace")))
 
     await bounded_gather(srcs, one, ctx.cfg.concurrency)
     # De-duplicate secrets found in multiple files; keep endpoints per file.

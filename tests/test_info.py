@@ -119,3 +119,35 @@ async def test_fingerprint_detects_tech(make_ctx):
     assert {"PHP", "WordPress", "generator: WordPress 6.4"} <= set(fp.tech)
     assert fp.cdn_waf == ["Cloudflare"]
     await ctx.net.close()
+
+
+# ---------------------------------------------------------------- regression: AXFR needs an IP
+def test_zone_transfer_resolves_nameserver_name(monkeypatch):
+    import asyncio
+
+    import dns.query
+    import dns.zone
+
+    from basctool.config import Config
+    from basctool.intel import DNSClient
+
+    seen = []
+
+    def fake_xfr(where, zone, **kw):
+        seen.append(where)
+        return iter(())
+
+    zone = dns.zone.from_text("@ 3600 IN SOA ns1 h 1 2 3 4 5\n@ 3600 IN NS ns1\nns1 IN A 192.0.2.53\nwww IN A 192.0.2.1\n",
+                              origin="example.com")
+    monkeypatch.setattr(dns.query, "xfr", fake_xfr)
+    monkeypatch.setattr(dns.zone, "from_xfr", lambda gen: (list(gen), zone)[1])
+
+    client = DNSClient(Config())
+
+    async def fake_query(name, rtype):
+        return ["192.0.2.53"] if (name, rtype) == ("ns1.example.com", "A") else []
+    monkeypatch.setattr(client, "query", fake_query)
+
+    status, count = asyncio.run(client.zone_transfer("example.com", "ns1.example.com", 2))
+    assert seen == ["192.0.2.53"]          # the IP, never the hostname
+    assert status == "vulnerable" and count == 4

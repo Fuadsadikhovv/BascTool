@@ -7,6 +7,7 @@ import ipaddress
 import os
 import re
 import ssl
+import warnings
 import tempfile
 from datetime import datetime, timezone
 from html import unescape
@@ -199,9 +200,14 @@ async def probe_weak_protocols(host: str, port: int, sni: str | None, timeout: f
         ctx.check_hostname = False
         ctx.verify_mode = ssl.CERT_NONE
         try:
-            ctx.minimum_version = ver
-            ctx.maximum_version = ver
-        except (ValueError, OSError):
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", DeprecationWarning)
+                ctx.minimum_version = ver
+                ctx.maximum_version = ver
+            # OpenSSL 3 refuses TLS 1.0/1.1 above security level 0, so without this the
+            # handshake fails locally and weak protocols are never detected.
+            ctx.set_ciphers("DEFAULT:@SECLEVEL=0")
+        except (ValueError, OSError, ssl.SSLError):
             continue  # this Python/OpenSSL build refuses to enable the legacy protocol at all
         try:
             reader, writer = await asyncio.wait_for(
@@ -433,8 +439,10 @@ async def run(ctx: Context) -> InfoResult:
              "they will not be port-scanned")
 
     if t.kind == "domain":
-        info("Email security (SPF / DMARC / DKIM)")
-        out.email = await collect_email_security(ctx, t.host)
+        # Only where mail is configured or at a zone apex; "www.example.com has no DMARC" is noise.
+        if out.dns.mx or await ctx.dns.query(t.host, "SOA"):
+            info("Email security (SPF / DMARC / DKIM)")
+            out.email = await collect_email_security(ctx, t.host)
         info("DNS zone transfer (AXFR) check")
         out.zone_transfer = await collect_zone_transfer(ctx, t.host, out.dns.ns)
 
