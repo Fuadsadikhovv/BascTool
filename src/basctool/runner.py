@@ -22,7 +22,8 @@ from .stages import STAGES
 from .target import safe_name
 
 STATE = "state.json"
-STAGE_TITLES = {"info": "Basic info", "ports": "Port scan", "subs": "Subdomains", "files": "Exposed files"}
+STAGE_TITLES = {"info": "Basic info", "ports": "Port scan", "subs": "Subdomains",
+                "files": "Exposed files", "vulns": "CVE lookup"}
 
 
 def stage_brief(r: RunResult, stage: str) -> str:
@@ -39,7 +40,13 @@ def stage_brief(r: RunResult, stage: str) -> str:
         return f"{len(ins)} in scope, {sum(bool(s.live_urls) for s in ins)} live"
     if stage == "files":
         hi = sum(1 for hf in r.files for f in hf.findings if f.severity in ("high", "medium"))
-        return f"{sum(len(hf.findings) for hf in r.files)} finding(s), {hi} high/medium"
+        js = sum(len(hf.js_findings) for hf in r.files)
+        return (f"{sum(len(hf.findings) for hf in r.files)} finding(s), {hi} high/medium"
+                + (f", {js} JS item(s)" if js else ""))
+    if stage == "vulns":
+        n = sum(len(v.cves) for v in r.vulns)
+        kev = sum(1 for v in r.vulns for c in v.cves if c.kev)
+        return f"{n} possible CVE(s)" + (f", {kev} actively exploited" if kev else "")
     return ""
 
 
@@ -184,5 +191,9 @@ async def _run_stage(ctx: Context, stage: str) -> None:
         ctx.result.subs = await s.run(ctx)
     elif stage == "files":
         from .stages import files as s
+
+        await s.run(ctx)
+    elif stage == "vulns":
+        from .stages import vulns as s
 
         await s.run(ctx)

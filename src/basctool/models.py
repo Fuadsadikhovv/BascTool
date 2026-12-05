@@ -56,6 +56,11 @@ class TLSInfo:
     sans: list[str] = field(default_factory=list)
     version: str | None = None
     error: str | None = None
+    self_signed: bool = False
+    expired: bool = False
+    days_left: int | None = None
+    protocols: list[str] = field(default_factory=list)  # negotiated protocols found enabled
+    issues: list[str] = field(default_factory=list)  # weak protocol / expiry / name mismatch …
 
 
 @dataclass
@@ -73,6 +78,33 @@ class HTTPFingerprint:
     cdn_waf: list[str] = field(default_factory=list)
     tls: TLSInfo | None = None
     error: str | None = None
+    sec_headers: list["SecHeaderIssue"] = field(default_factory=list)
+    cors: str | None = None  # note when Access-Control-Allow-Origin is dangerously permissive
+
+
+@dataclass
+class SecHeaderIssue:
+    header: str
+    severity: str  # medium | low | info
+    note: str
+
+
+@dataclass
+class EmailSecurity:
+    spf: str | None = None
+    spf_policy: str | None = None  # -all (strict) | ~all (soft) | ?all | +all (none)
+    dmarc: str | None = None
+    dmarc_policy: str | None = None  # none | quarantine | reject | (missing)
+    dkim_selectors: list[str] = field(default_factory=list)
+    issues: list[str] = field(default_factory=list)
+
+
+@dataclass
+class ZoneTransfer:
+    nameserver: str
+    status: str  # vulnerable | refused | error
+    records: int = 0
+    note: str | None = None
 
 
 @dataclass
@@ -81,6 +113,8 @@ class InfoResult:
     whois_domain: WhoisInfo | None = None
     whois_ips: list[WhoisInfo] = field(default_factory=list)
     http: list[HTTPFingerprint] = field(default_factory=list)
+    email: EmailSecurity | None = None
+    zone_transfer: list[ZoneTransfer] = field(default_factory=list)
 
 
 @dataclass
@@ -92,6 +126,7 @@ class Port:
     product: str | None = None
     version: str | None = None
     extrainfo: str | None = None
+    cpe: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -117,6 +152,7 @@ class Subdomain:
     live_urls: list[str] = field(default_factory=list)
     scan_ips: list[str] = field(default_factory=list)  # IPs whose HostScan applies
     hosting: str = ""  # CDN / third-party hint (e.g. "CNAME -> Cloudflare")
+    takeover: str = ""  # provider name when the subdomain looks takeover-able
 
 
 @dataclass
@@ -145,6 +181,39 @@ class HostFiles:
     archived: list[FileFinding] = field(default_factory=list)
     findings: list[FileFinding] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
+    js_findings: list["JSFinding"] = field(default_factory=list)
+
+
+@dataclass
+class JSFinding:
+    url: str  # the JS file the item was found in
+    kind: str  # endpoint | secret
+    value: str
+    detail: str = ""  # secret type, or absolute URL for an endpoint
+    severity: str = "info"
+
+
+@dataclass
+class CVE:
+    id: str
+    cvss: float | None = None
+    severity: str = "unknown"  # critical | high | medium | low | none | unknown
+    summary: str = ""
+    kev: bool = False  # in CISA Known Exploited Vulnerabilities
+    epss: float | None = None  # exploit-prediction score 0..1
+    url: str = ""
+
+
+@dataclass
+class ServiceVuln:
+    where: str  # host:port or URL
+    product: str
+    version: str
+    cpe: str | None = None
+    source: str = "nvd"  # nvd | nuclei
+    confirmed: bool = False  # true for nuclei template hits, false for version-only matches
+    cves: list[CVE] = field(default_factory=list)
+    note: str | None = None
 
 
 @dataclass
@@ -171,6 +240,7 @@ class RunResult:
     hosts: dict[str, HostScan] = field(default_factory=dict)  # ip -> scan
     subs: SubsResult | None = None
     files: list[HostFiles] = field(default_factory=list)
+    vulns: list[ServiceVuln] = field(default_factory=list)
     out_of_scope: list[str] = field(default_factory=list)
     blocks: list[BlockEvent] = field(default_factory=list)
 

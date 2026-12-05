@@ -113,6 +113,80 @@ def render(r: RunResult, run_dir: Path | None, console: Console, verbose: bool =
         if archived:
             console.print(f"  [dim]{archived} interesting archived URL(s) listed in the report[/dim]")
 
+    # ---------------------------------------------------------------- Subdomain takeover
+    tko = common.takeovers(r)
+    if tko:
+        t = Table(box=box.SIMPLE_HEAD, show_edge=False, pad_edge=False)
+        t.add_column("Subdomain", style="bold")
+        t.add_column("Finding", overflow="fold")
+        for name, note in tko:
+            t.add_row(name, note)
+        console.print()
+        console.print(Panel(t, title="[bold red]⚠ Possible subdomain takeover", border_style="red",
+                            box=box.ROUNDED))
+
+    # ---------------------------------------------------------------- CVEs
+    if r.vulns:
+        c = common.cve_counts(r)
+        total = sum(c[s] for s in common.CVE_SEV)
+        console.print(_section("Possible vulnerabilities (version-based)",
+                               f"{c['critical']} critical · {c['high']} high · {c['medium']} medium"
+                               + (f" · {c['kev']} KEV ⚠" if c['kev'] else "")))
+        rows = [row for row in common.vuln_rows(r)
+                if verbose or row[1].kev or row[1].severity in ("critical", "high")]
+        if rows:
+            t = Table(box=box.SIMPLE_HEAD, show_edge=False, pad_edge=False)
+            for col in ("Sev", "CVSS", "CVE", "Service", "Where", "KEV", "EPSS"):
+                t.add_column(col, overflow="fold")
+            cstyle = {"critical": "bold white on red", "high": "red", "medium": "yellow", "low": "cyan"}
+            for sv, cve in rows[:40]:
+                t.add_row(Text(cve.severity.upper(), style=cstyle.get(cve.severity, "dim")),
+                          f"{cve.cvss:.1f}" if cve.cvss else "-", cve.id,
+                          f"{sv.product} {sv.version}", sv.where,
+                          Text("YES", style="bold red") if cve.kev else "",
+                          f"{cve.epss:.0%}" if cve.epss is not None else "")
+            console.print(t)
+            if not verbose and total > len(rows):
+                console.print(f"  [dim]+ {total - len(rows)} lower-severity CVE(s) in the report[/dim]")
+        elif total:
+            console.print(f"  [dim]{total} lower-severity CVE(s) in the report[/dim]")
+        else:
+            console.print("  no version-based CVE matches")
+        console.print("  [dim]version-based: verify before relying on these[/dim]")
+
+    # ---------------------------------------------------------------- JS secrets
+    secrets = common.js_findings(r, "secret")
+    endpoints = common.js_findings(r, "endpoint")
+    if secrets or endpoints:
+        console.print(_section("JavaScript analysis",
+                               f"{len(secrets)} secret(s), {len(endpoints)} endpoint(s)"))
+        for f in secrets:
+            console.print(f"  [bold red]{f.detail}[/bold red]: {f.value}  [dim]{common.short_url(f.url)}[/dim]")
+        if endpoints:
+            console.print(f"  [dim]{len(endpoints)} endpoint(s) extracted - listed in the report[/dim]")
+
+    # ---------------------------------------------------------------- Email & hardening
+    em = common.email_security(r)
+    zt = common.zone_transfers(r)
+    hdr = common.sec_header_rows(r)
+    tls = common.tls_issue_rows(r)
+    if em or zt or hdr or tls:
+        console.print(_section("Hardening"))
+        if zt:
+            for z in zt:
+                console.print(f"  [bold red]DNS zone transfer allowed[/bold red] by {z.nameserver}: "
+                              f"{z.records} records exposed")
+        if em and em.issues:
+            console.print(f"  [yellow]Email spoofing:[/yellow] SPF={em.spf_policy or 'none'} "
+                          f"DMARC={em.dmarc_policy or 'none'}")
+            for i in em.issues:
+                console.print(f"    [dim]- {i}[/dim]")
+        if hdr:
+            med = sum(1 for _, _, sev, _ in hdr if sev == "medium")
+            console.print(f"  Security headers: {len(hdr)} issue(s) ({med} medium) - see report")
+        for url, issues in tls:
+            console.print(f"  [yellow]TLS[/yellow] {common.short_url(url)}: {'; '.join(issues)}")
+
     # ---------------------------------------------------------------- Blocking
     blocks = common.block_rows(r)
     if blocks:

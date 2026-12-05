@@ -136,6 +136,7 @@ def expand_ports(spec: str) -> list[int]:
 ENV_KEYS = {
     "securitytrails": "BASCTOOL_SECURITYTRAILS_KEY",
     "virustotal": "BASCTOOL_VIRUSTOTAL_KEY",
+    "nvd": "BASCTOOL_NVD_KEY",
 }
 
 

@@ -1,1 +1,1 @@
-STAGES = ("info", "ports", "subs", "files")
+STAGES = ("info", "ports", "subs", "files", "vulns")

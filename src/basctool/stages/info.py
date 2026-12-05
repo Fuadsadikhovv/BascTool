@@ -8,7 +8,7 @@ import os
 import re
 import ssl
 import tempfile
-from datetime import datetime
+from datetime import datetime, timezone
 from html import unescape
 from typing import Any
 from urllib.parse import urljoin, urlsplit
@@ -17,9 +17,11 @@ import httpx
 
 from ..console import alert, detail, good, info, warn
 from ..context import Context
+from .. import email_sec
 from ..fingerprints import detect_cdn_waf, detect_tech
-from ..models import DNSRecords, HTTPFingerprint, InfoResult, TLSInfo, WhoisInfo
+from ..models import DNSRecords, HTTPFingerprint, InfoResult, TLSInfo, WhoisInfo, ZoneTransfer
 from ..target import is_ip
+from ..webchecks import analyze_cors, analyze_headers, grade_tls
 
 TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.I | re.S)
 MAX_BODY = 65536
@@ -171,13 +173,48 @@ def _name(rdn_seq: Any) -> str | None:
 
 def parse_cert_dict(cert: dict[str, Any]) -> TLSInfo:
     """Parse the dict format of ssl.getpeercert() / ssl._ssl._test_decode_cert()."""
-    return TLSInfo(
+    tls = TLSInfo(
         subject=_name(cert.get("subject")),
         issuer=_name(cert.get("issuer")),
         not_before=cert.get("notBefore"),
         not_after=cert.get("notAfter"),
         sans=[v for k, v in cert.get("subjectAltName", ()) if k in ("DNS", "IP Address")],
     )
+    tls.self_signed = bool(tls.subject) and tls.subject == tls.issuer
+    if tls.not_after:
+        try:
+            exp = datetime.strptime(tls.not_after, "%b %d %H:%M:%S %Y %Z")
+            tls.days_left = (exp - datetime.now(timezone.utc).replace(tzinfo=None)).days
+            tls.expired = tls.days_left < 0
+        except ValueError:
+            pass
+    return tls
+
+
+async def probe_weak_protocols(host: str, port: int, sni: str | None, timeout: float) -> list[str]:
+    """Return which legacy TLS protocols the server still accepts (TLSv1.0 / TLSv1.1)."""
+    enabled: list[str] = []
+    for name, ver in (("TLSv1.0", ssl.TLSVersion.TLSv1), ("TLSv1.1", ssl.TLSVersion.TLSv1_1)):
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        try:
+            ctx.minimum_version = ver
+            ctx.maximum_version = ver
+        except (ValueError, OSError):
+            continue  # this Python/OpenSSL build refuses to enable the legacy protocol at all
+        try:
+            reader, writer = await asyncio.wait_for(
+                asyncio.open_connection(host, port, ssl=ctx, server_hostname=sni), timeout=timeout)
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except (OSError, ssl.SSLError):
+                pass
+            enabled.append(name)
+        except (OSError, asyncio.TimeoutError, ssl.SSLError):
+            pass
+    return enabled
 
 
 def decode_der_cert(der: bytes) -> dict[str, Any]:
@@ -210,7 +247,8 @@ async def fetch_tls(ctx: Context, host: str, port: int, sni: str | None) -> TLSI
         der = sslobj.getpeercert(binary_form=True) if sslobj else None
         tls = parse_cert_dict(decode_der_cert(der)) if der else TLSInfo(error="no certificate")
         tls.version = sslobj.version() if sslobj else None
-        return tls
+        if tls.version:
+            tls.protocols = [tls.version]
     except Exception as exc:  # decoding problems should never kill the stage
         return TLSInfo(error=f"{type(exc).__name__}: {exc}")
     finally:
@@ -219,6 +257,12 @@ async def fetch_tls(ctx: Context, host: str, port: int, sni: str | None) -> TLSI
             await writer.wait_closed()
         except (OSError, ssl.SSLError):
             pass
+    try:
+        tls.protocols = sorted(set(tls.protocols) | set(
+            await probe_weak_protocols(host, port, sni, min(ctx.cfg.timeout, 5.0))))
+    except Exception:  # protocol probing is best-effort
+        pass
+    return grade_tls(tls, sni or "")
 
 
 async def _get_limited(ctx: Context, url: str) -> tuple[httpx.Response, bytes]:
@@ -263,6 +307,9 @@ async def fingerprint_url(ctx: Context, url: str) -> tuple[HTTPFingerprint, str]
     names = cookie_names(fp.cookies)
     fp.tech = detect_tech(headers, names, text)
     fp.cdn_waf = detect_cdn_waf(headers, names)
+    if fp.status is not None and fp.status < 400:
+        fp.sec_headers = analyze_headers(headers, (fp.final_url or url).startswith("https://"))
+        fp.cors = analyze_cors(headers)
     return fp, text
 
 
@@ -345,10 +392,38 @@ async def collect_dns(ctx: Context, host: str) -> DNSRecords:
     return rec
 
 
+async def collect_email_security(ctx: Context, domain: str) -> "email_sec.EmailSecurity":
+    dmarc, *selector_txts = await asyncio.gather(
+        ctx.dns.query(f"_dmarc.{domain}", "TXT"),
+        *(ctx.dns.query(f"{sel}._domainkey.{domain}", "TXT") for sel in email_sec.COMMON_DKIM_SELECTORS))
+    txt = ctx.result.info.dns.txt if ctx.result.info else await ctx.dns.query(domain, "TXT")
+    found = [sel for sel, recs in zip(email_sec.COMMON_DKIM_SELECTORS, selector_txts)
+             if any("dkim" in r.lower() or "v=dkim" in r.lower() or "p=" in r for r in recs)]
+    return email_sec.analyze(txt, dmarc, found)
+
+
+async def collect_zone_transfer(ctx: Context, domain: str, nameservers: list[str]) -> list[ZoneTransfer]:
+    out: list[ZoneTransfer] = []
+    for ns in nameservers[:6]:
+        ns_host = ns.rstrip(".")
+        try:
+            status, count = await ctx.dns.zone_transfer(domain, ns_host, min(ctx.cfg.timeout, 10.0))
+        except Exception as exc:
+            out.append(ZoneTransfer(nameserver=ns_host, status="error", note=f"{type(exc).__name__}"))
+            continue
+        note = None
+        if status == "vulnerable":
+            note = f"AXFR allowed: leaked {count} records - full DNS zone exposed"
+            alert(f"DNS zone transfer (AXFR) allowed by {ns_host}: {count} records exposed")
+        out.append(ZoneTransfer(nameserver=ns_host, status=status, records=count, note=note))
+    return out
+
+
 # =========================================================================== stage
 async def run(ctx: Context) -> InfoResult:
     t = ctx.result.target
     out = InfoResult()
+    ctx.result.info = out  # expose partial results to sub-collectors as we go
 
     info(f"DNS records for {t.host}")
     out.dns = await collect_dns(ctx, t.host)
@@ -356,6 +431,12 @@ async def run(ctx: Context) -> InfoResult:
     if res.third_party:
         warn(f"{t.host}: third-party/CDN IPs detected ({res.third_party_reason}); "
              "they will not be port-scanned")
+
+    if t.kind == "domain":
+        info("Email security (SPF / DMARC / DKIM)")
+        out.email = await collect_email_security(ctx, t.host)
+        info("DNS zone transfer (AXFR) check")
+        out.zone_transfer = await collect_zone_transfer(ctx, t.host, out.dns.ns)
 
     info("WHOIS / RDAP")
     if t.kind == "domain":

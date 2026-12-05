@@ -75,6 +75,7 @@ def parse_nmap_xml(xml_text: str) -> list[HostScan]:
                 product=svc.get("product") if svc is not None else None,
                 version=svc.get("version") if svc is not None else None,
                 extrainfo=svc.get("extrainfo") if svc is not None else None,
+                cpe=[c.text for c in p.findall("service/cpe") if c.text],
             ))
         hs.filtered += sum(1 for p in hs.ports if p.state in ("filtered", "open|filtered"))
         hs.ports = [p for p in hs.ports if p.state not in ("filtered", "closed")]

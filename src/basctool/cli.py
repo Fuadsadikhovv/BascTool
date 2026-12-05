@@ -41,7 +41,7 @@ def main(
     target: Annotated[str, typer.Argument(help="Domain, URL or IP to assess.")],
     scope: Annotated[Path, typer.Option("--scope", "-s", help="Scope file (domains / IPs / CIDRs).",
                                         exists=True, dir_okay=False, readable=True)],
-    stages: Annotated[str, typer.Option(help="Comma-separated: info,ports,subs,files (or 'all').")] = "all",
+    stages: Annotated[str, typer.Option(help="Comma-separated: info,ports,subs,files,vulns (or 'all').")] = "all",
     brute: Annotated[bool, typer.Option("--brute", help="Enable DNS and directory brute force.")] = False,
     wordlist: Annotated[Optional[Path], typer.Option(help="Wordlist for subdomain brute force "
                         "(also used for dir brute force when 'subs' is not run).", exists=True, dir_okay=False)] = None,
