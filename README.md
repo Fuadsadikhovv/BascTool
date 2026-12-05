@@ -1,14 +1,15 @@
 # BascTool (`basctool`)
 
-Scope-safe, modular recon CLI for **authorized** red-team engagements. One command runs four
+Scope-safe, modular recon CLI for **authorized** red-team engagements. One command runs five
 stages against a domain, URL or IP and writes JSON and Markdown reports:
 
 | Stage | What it does |
 |---|---|
-| `info` | DNS (A, AAAA, CNAME, MX, NS, TXT), reverse DNS, WHOIS/RDAP for the domain and its IPs, HTTP(S) fingerprint (status, redirects, title, headers, cookies, tech), TLS certificate, CDN/WAF hints |
+| `info` | DNS (A, AAAA, CNAME, MX, NS, TXT), reverse DNS, WHOIS/RDAP for the domain and its IPs, HTTP(S) fingerprint (status, redirects, title, headers, cookies, tech), TLS certificate **grading** (self-signed, expiry, weak protocols, name mismatch), **HTTP security headers + CORS**, **email security** (SPF/DMARC/DKIM), **DNS zone transfer (AXFR)** checks, CDN/WAF hints |
 | `ports` | nmap's 1000 most common TCP ports plus 1–1024 and extra high ports (~1900), or all 65535 with `--all-ports`. Uses nmap `-sS -sV` (`-sT` without root) and parses its XML output. Retries with `-Pn` when a host ignores ping. Falls back to a rate-limited Python connect scan |
-| `subs` | Passive sources (crt.sh, certificate SANs, subfinder, SecurityTrails/VirusTotal keys) plus optional DNS brute force with wildcard detection. Resolves each name, triages it against the scope, checks for live HTTP(S) and port-scans every in-scope subdomain, scanning each IP once |
-| `files` | Wayback CDX/gau historical URLs filtered to interesting extensions, robots.txt, sitemap.xml, security.txt, common sensitive paths, directory listings, and optional dir brute force (ffuf or built-in) with soft-404 detection |
+| `subs` | Passive sources (crt.sh, certificate SANs, subfinder, SecurityTrails/VirusTotal keys) plus optional DNS brute force with wildcard detection. Resolves each name, triages it against the scope, checks for live HTTP(S), **flags possible subdomain takeovers** (dangling CNAMEs to unclaimed SaaS providers), and port-scans every in-scope subdomain, scanning each IP once |
+| `files` | Wayback CDX/gau historical URLs filtered to interesting extensions, robots.txt, sitemap.xml, security.txt, common sensitive paths, directory listings, **admin/login panel detection**, **JavaScript analysis** (leaked secrets + extracted endpoints), and optional dir brute force (ffuf or built-in) with soft-404 detection |
+| `vulns` | Builds CPEs from detected product/version strings (nmap services and HTTP `Server`/`X-Powered-By`) and looks up known CVEs via the NVD API, enriched with the CISA **KEV** catalog and **EPSS** exploit-probability scores. Version-based matches only — leads to verify, not proof of exploitability |
 
 > ⚠ Use only against systems you are explicitly authorized to test. The scope file is
 > mandatory, and the tool refuses to touch anything outside it.
@@ -60,12 +61,15 @@ basctool 203.0.113.10 -s scope.txt --rate 2 --concurrency 2 --pn
 
 # Resume the last unfinished run for this target (completed stages and scanned IPs are skipped)
 basctool example.com -s scope.txt --resume
+
+# Fingerprint services, then check detected versions against NVD/KEV/EPSS
+basctool example.com -s scope.txt --stages info,ports,vulns
 ```
 
 | Option | Meaning |
 |---|---|
 | `--scope/-s FILE` | **Required.** Scope file (see below) |
-| `--stages` | `info,ports,subs,files` or `all` (default) |
+| `--stages` | `info,ports,subs,files,vulns` or `all` (default) |
 | `--brute` | Enable DNS brute force (subs) and dir brute force (files) |
 | `--wordlist` | Subdomain brute-force wordlist. Also used for dir brute force when `subs` is not run |
 | `--files-wordlist` | Dir/file brute-force wordlist |
@@ -154,11 +158,43 @@ You are told:
 WAF block pages are never reported as findings. For nmap, when most ports come back
 *filtered*, the port table notes that a firewall may be hiding open ports.
 
+## Vulnerability & exposure checks
+
+Beyond enumeration, the tool runs lightweight analysis passes and collects the results into the
+report's findings:
+
+* **CVE lookup (`vulns` stage).** Product and version strings from nmap services and HTTP
+  `Server` / `X-Powered-By` headers are turned into CPEs (nmap's own CPE is preferred) and
+  queried against the [NVD](https://nvd.nist.gov) API. Each CVE is enriched with the CISA
+  [KEV](https://www.cisa.gov/known-exploited-vulnerabilities-catalog) catalog (known
+  exploited → highlighted) and [EPSS](https://www.first.org/epss) exploit probability. Results
+  are **version-based**: a back-ported distro fix can keep the upstream version string, so every
+  match is marked unconfirmed — verify before relying on it. An optional NVD API key (`nvd:` in
+  config or `BASCTOOL_NVD_KEY`) raises the rate limit.
+* **Subdomain takeover (`subs`).** In-scope names whose CNAME points at an unclaimed SaaS
+  provider (GitHub Pages, Heroku, S3, Azure, Shopify, Fastly, …) are flagged when the live
+  response carries that provider's "no such site" fingerprint or the target no longer resolves.
+* **Email security (`info`).** SPF, DMARC and common DKIM selectors are read from DNS and graded:
+  missing records, SPF `~all`/`?all` softfail, and DMARC `p=none` are reported as spoofing risk.
+* **DNS zone transfer (`info`).** Each authoritative nameserver is asked for an AXFR; a
+  nameserver that answers is a high-severity finding (the whole zone is exposed).
+* **HTTP security headers + CORS (`info`).** Missing/weak `Content-Security-Policy`,
+  `Strict-Transport-Security`, `X-Frame-Options`, `X-Content-Type-Options`, `Referrer-Policy`,
+  `Permissions-Policy`, and risky `Access-Control-Allow-Origin` (wildcard, or reflected with
+  credentials) are listed.
+* **TLS grading (`info`).** Self-signed or expired certificates, certificates close to expiry,
+  weak enabled protocols (TLS 1.0/1.1) and hostname mismatches.
+* **JavaScript analysis (`files`).** Same-site `.js` files (capped at 1 MB each, 40 files) are
+  scanned for leaked secrets (AWS/Google/Slack/Stripe/GitHub/… key shapes, with
+  placeholder/example values ignored) and for referenced API endpoints.
+* **Admin / login panel detection (`files`).** Common admin and login paths are probed and
+  confirmed against per-path body signatures.
+
 ## Configuration
 
 See [`config.example.yaml`](config.example.yaml). API keys can also come from the environment:
-`BASCTOOL_SECURITYTRAILS_KEY`, `BASCTOOL_VIRUSTOTAL_KEY`. Throttling can be set with
-`BASCTOOL_RATE`, `BASCTOOL_DNS_RATE`, `BASCTOOL_CONCURRENCY` and `BASCTOOL_TIMEOUT`.
+`BASCTOOL_SECURITYTRAILS_KEY`, `BASCTOOL_VIRUSTOTAL_KEY`, `BASCTOOL_NVD_KEY`. Throttling can be
+set with `BASCTOOL_RATE`, `BASCTOOL_DNS_RATE`, `BASCTOOL_CONCURRENCY` and `BASCTOOL_TIMEOUT`.
 
 ## Development
 
@@ -169,8 +205,11 @@ pytest -q
 
 The tests run offline. They cover the scope/target parsers, the nmap XML parser, and the
 crt.sh/subfinder/RDAP/ipwhois/python-whois/Cymru/CDX/gau/ffuf/robots/sitemap/security.txt
-parsers. They also cover TLS certificate decoding, soft-404 logic, and end-to-end runs of the
-connect scan and file checks against local servers.
+parsers. They also cover TLS certificate decoding and grading, soft-404 logic, the firewall/WAF
+block detector, the CPE builder and NVD/KEV/EPSS parsers, the SPF/DMARC, takeover, security-header,
+CORS and JavaScript analyzers, the report renderers, and end-to-end runs of the connect scan and
+file checks against local servers. CVE/archive lookups degrade gracefully when the network is
+unavailable and are tested with mocked responses.
 
 Layout:
 
@@ -183,9 +222,15 @@ src/basctool/
   context.py      per-run context (scope decisions, resolution cache)
   intel.py        DNS, ASN (Team Cymru), third-party classification
   fingerprints.py tech / CDN / WAF signatures
+  blocking.py     firewall/WAF block detection state machine
   net.py          rate limiter, httpx clients, bounded gather
   tools.py        external tool detection + subprocess helper
-  stages/         info.py, ports.py, subs.py, files.py
+  cve.py          CPE building + NVD / KEV / EPSS lookup
+  email_sec.py    SPF / DMARC / DKIM analysis
+  takeover.py     subdomain-takeover fingerprints
+  webchecks.py    HTTP security headers, CORS, TLS grading
+  jsanalyze.py    JavaScript secret + endpoint extraction
+  stages/         info.py, ports.py, subs.py, files.py, vulns.py
   report/         common.py (shared facts), summary.py (console), markdown.py, json_report.py
-  data/           built-in wordlists + sensitive path list
+  data/           built-in wordlists + sensitive path list + admin paths + nmap top-1000
 ```

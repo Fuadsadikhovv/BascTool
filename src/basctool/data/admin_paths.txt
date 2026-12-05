@@ -1,0 +1,40 @@
+# path [signature-regex]  - management / login interfaces worth noting (recognise only, no auth attempts)
+/admin	(?i)login|sign in|dashboard|<title>[^<]*admin
+/admin/login	(?i)login|password
+/administrator/	(?i)joomla|administrator|login
+/wp-admin/	(?i)wordpress|wp-login|user_login
+/wp-login.php	(?i)wordpress|user_login
+/user/login	(?i)drupal|login
+/login	(?i)login|password|sign in
+/manager/html	(?i)tomcat|manager
+/manager/status	(?i)tomcat
+/jenkins/	(?i)jenkins|hudson
+/phpmyadmin/	(?i)phpmyadmin|pma
+/pma/	(?i)phpmyadmin
+/adminer.php	(?i)adminer
+/grafana/login	(?i)grafana
+/login?next=%2F	(?i)grafana
+/kibana/	(?i)kibana
+/_plugin/kibana/	(?i)kibana
+/solr/	(?i)solr admin
+/jmx-console/	(?i)jboss|jmx
+/web-console/	(?i)jboss
+/rundeck/	(?i)rundeck
+/zabbix/	(?i)zabbix
+/nagios/	(?i)nagios
+/portainer/	(?i)portainer
+/rabbitmq/	(?i)rabbitmq
+/consul/	(?i)consul
+/.well-known/security.txt
+/cgi-bin/	(?i)index of|cgi
+/wp-json/wp/v2/users	(?i)"id":|"slug":
+/server-status	(?i)apache server status
+/manager	(?i)tomcat|login
+/dashboard	(?i)login|dashboard
+/console	(?i)console|login
+/webmail/	(?i)roundcube|horde|webmail
+/owa/	(?i)outlook|exchange
+/remote/login	(?i)fortinet|fortigate
+/vpn/	(?i)vpn|login
+/citrix/	(?i)citrix
+/.git	(?i)index of

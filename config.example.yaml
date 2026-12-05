@@ -53,8 +53,13 @@ wordlist_files: null
 # Custom DNS resolvers (system resolvers when empty)
 resolvers: []
 
-# Optional passive-source API keys (env: BASCTOOL_SECURITYTRAILS_KEY, BASCTOOL_VIRUSTOTAL_KEY).
+# Stage 5 (vulns): CVE lookup uses NVD + CISA KEV + EPSS. Matching is version-based (a lead to
+# verify, not proof). An NVD API key is optional and only raises the request rate limit.
+
+# Optional API keys (env: BASCTOOL_SECURITYTRAILS_KEY, BASCTOOL_VIRUSTOTAL_KEY, BASCTOOL_NVD_KEY).
+# securitytrails/virustotal feed the subs stage; nvd raises the CVE lookup rate limit.
 # subfinder uses its own ~/.config/subfinder/provider-config.yaml.
 api_keys:
   securitytrails: ""
   virustotal: ""
+  nvd: ""

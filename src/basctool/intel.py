@@ -11,8 +11,11 @@ from dataclasses import dataclass, field
 
 import dns.asyncresolver
 import dns.exception
+import dns.query
 import dns.resolver
 import dns.reversename
+import dns.xfr
+import dns.zone
 
 from .config import Config
 from .fingerprints import is_cloudflare_ip, third_party_asn, third_party_cname
@@ -88,6 +91,20 @@ class DNSClient:
         except (dns.exception.SyntaxError, ValueError):
             return []
         return await self.query(rev, "PTR")
+
+    async def zone_transfer(self, domain: str, nameserver: str, timeout: float = 10.0) -> tuple[str, int]:
+        """Attempt an AXFR. Returns (status, record_count): status is vulnerable|refused|error."""
+        def _xfr() -> int:
+            z = dns.zone.from_xfr(dns.query.xfr(nameserver, domain, timeout=timeout, lifetime=timeout))
+            return sum(1 for _ in z.nodes)
+
+        try:
+            count = await asyncio.wait_for(asyncio.to_thread(_xfr), timeout=timeout + 5)
+            return "vulnerable", count
+        except (dns.xfr.TransferError, dns.exception.FormError, dns.query.BadResponse):
+            return "refused", 0
+        except (OSError, asyncio.TimeoutError, dns.exception.DNSException, EOFError):
+            return "error", 0
 
     async def asn(self, ip: str) -> ASNInfo:
         """Origin ASN via Team Cymru's DNS interface (cheap, no HTTP)."""

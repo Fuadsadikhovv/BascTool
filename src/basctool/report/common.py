@@ -5,9 +5,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
-from ..models import FileFinding, RunResult, Subdomain
+from ..models import CVE, FileFinding, RunResult, Subdomain
 
 SEVERITIES = ("high", "medium", "low", "info")
+CVE_SEV = ("critical", "high", "medium", "low", "none", "unknown")
 
 
 @dataclass
@@ -167,3 +168,65 @@ def severity_counts(r: RunResult) -> dict[str, int]:
 def short_url(url: str) -> str:
     p = urlsplit(url)
     return f"{p.netloc}{p.path}" + (f"?{p.query}" if p.query else "")
+
+
+# ------------------------------------------------------------------ new checks
+def email_security(r: RunResult):
+    return r.info.email if r.info else None
+
+
+def zone_transfers(r: RunResult, vulnerable_only: bool = True):
+    zs = r.info.zone_transfer if r.info else []
+    return [z for z in zs if z.status == "vulnerable"] if vulnerable_only else zs
+
+
+def sec_header_rows(r: RunResult) -> list[tuple[str, str, str, str]]:
+    """(url, header, severity, note) for every missing/weak security header."""
+    rows = []
+    for fp in (r.info.http if r.info else []):
+        for issue in fp.sec_headers:
+            rows.append((fp.final_url or fp.url, issue.header, issue.severity, issue.note))
+        if fp.cors:
+            rows.append((fp.final_url or fp.url, "CORS", "medium", fp.cors))
+    return rows
+
+
+def tls_issue_rows(r: RunResult) -> list[tuple[str, list[str]]]:
+    rows = []
+    for fp in (r.info.http if r.info else []):
+        if fp.tls and fp.tls.issues:
+            rows.append((fp.final_url or fp.url, fp.tls.issues))
+    return rows
+
+
+def takeovers(r: RunResult) -> list[tuple[str, str]]:
+    if not r.subs:
+        return []
+    return [(s.name, s.takeover) for s in r.subs.subdomains if s.takeover]
+
+
+def js_findings(r: RunResult, kind: str):
+    out = []
+    for hf in r.files:
+        for f in hf.js_findings:
+            if f.kind == kind:
+                out.append(f)
+    return out
+
+
+def vuln_rows(r: RunResult) -> list[tuple[object, object]]:
+    """(ServiceVuln, CVE) flattened and ranked, KEV and severity first."""
+    rows = [(sv, c) for sv in r.vulns for c in sv.cves]
+    return sorted(rows, key=lambda t: (not t[1].kev, CVE_SEV.index(t[1].severity)
+                                       if t[1].severity in CVE_SEV else 9, -(t[1].cvss or 0)))
+
+
+def cve_counts(r: RunResult) -> dict[str, int]:
+    counts = {s: 0 for s in CVE_SEV}
+    counts["kev"] = 0
+    for sv in r.vulns:
+        for c in sv.cves:
+            counts[c.severity] = counts.get(c.severity, 0) + 1
+            if c.kev:
+                counts["kev"] += 1
+    return counts

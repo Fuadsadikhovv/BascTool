@@ -23,8 +23,9 @@ from rich.table import Table
 
 from ..blocking import detect_waf
 from ..console import detail, good, info, progress, warn
+from ..jsanalyze import extract_script_srcs, scan_js
 from ..context import Context
-from ..models import FileFinding, HostFiles
+from ..models import FileFinding, HostFiles, JSFinding
 from ..net import bounded_gather
 from ..tools import run_cmd, which
 
@@ -125,8 +126,8 @@ def parse_ffuf(data: dict) -> list[FileFinding]:
     return out
 
 
-def load_common_paths() -> list[tuple[str, str | None]]:
-    text = resources.files("basctool.data").joinpath("common_paths.txt").read_text()
+def _load_path_list(filename: str) -> list[tuple[str, str | None]]:
+    text = resources.files("basctool.data").joinpath(filename).read_text()
     out = []
     for line in text.splitlines():
         if not line.strip() or line.startswith("#"):
@@ -134,6 +135,14 @@ def load_common_paths() -> list[tuple[str, str | None]]:
         parts = line.split("\t", 1)
         out.append((parts[0].strip(), parts[1].strip() if len(parts) > 1 else None))
     return out
+
+
+def load_common_paths() -> list[tuple[str, str | None]]:
+    return _load_path_list("common_paths.txt")
+
+
+def load_admin_paths() -> list[tuple[str, str | None]]:
+    return _load_path_list("admin_paths.txt")
 
 
 def load_dir_wordlist(path: str | None) -> list[str]:
@@ -359,6 +368,40 @@ async def dir_brute(ctx: Context, base: str, baselines: list[Signature]) -> list
     return [r for r in results if isinstance(r, FileFinding)]
 
 
+JS_CAP = 1024 * 1024  # bytes read from each JS file
+MAX_JS_FILES = 40
+
+
+async def analyze_scripts(ctx: Context, base: str) -> list[JSFinding]:
+    """Download the same-host JavaScript referenced by the home page and scan it."""
+    try:
+        resp, body = await ctx.net.get_capped(base, 512 * 1024, text_only=True)
+    except httpx.HTTPError:
+        return []
+    html = body.decode(resp.encoding or "utf-8", errors="replace")
+    srcs = extract_script_srcs(html, base, same_host_only=True)[:MAX_JS_FILES]
+    out: list[JSFinding] = []
+
+    async def one(js_url: str) -> None:
+        try:
+            r, b = await ctx.net.get_capped(js_url, JS_CAP, text_only=False)
+        except httpx.HTTPError:
+            return
+        if r.status_code == 200 and b:
+            out.extend(scan_js(js_url, b.decode("latin-1", errors="replace")))
+
+    await bounded_gather(srcs, one, ctx.cfg.concurrency)
+    # De-duplicate secrets found in multiple files; keep endpoints per file.
+    seen: set[tuple[str, str]] = set()
+    deduped = []
+    for f in out:
+        key = (f.kind, f.value if f.kind == "secret" else f.detail)
+        if key not in seen:
+            seen.add(key)
+            deduped.append(f)
+    return deduped
+
+
 async def scan_host(ctx: Context, base: str, prog=None, task=None) -> HostFiles:
     hf = HostFiles(base_url=base)
     host = urlsplit(base).hostname or ""
@@ -411,8 +454,9 @@ async def scan_host(ctx: Context, base: str, prog=None, task=None) -> HostFiles:
                                       lambda u: check_url(ctx, u, "wayback-live", baselines), ctx.cfg.concurrency)
         hf.findings += [c for c in checks if isinstance(c, FileFinding)]
 
-    # Common sensitive paths + robots paths (no wildcards) + directory listing checks.
+    # Common sensitive paths + admin panels + robots paths (no wildcards) + directory listing checks.
     candidates: list[tuple[str, str, str | None]] = [(p, "common-path", s) for p, s in load_common_paths()]
+    candidates += [(p, "admin-panel", s) for p, s in load_admin_paths()]
     candidates += [(p, "robots", None) for p in hf.robots_disallow[:100] if "*" not in p and "$" not in p]
     candidates += [(d, "dir-listing", None) for d in ("/", "/backup/", "/backups/", "/uploads/", "/files/")]
     seen: set[str] = {f.url for f in hf.findings}
@@ -433,6 +477,9 @@ async def scan_host(ctx: Context, base: str, prog=None, task=None) -> HostFiles:
 
     if ctx.brute:
         hf.findings += [f for f in await dir_brute(ctx, base, baselines) if f.url not in seen]
+
+    hf.js_findings = await analyze_scripts(ctx, base)
+
     state = ctx.net.monitor.state(host)
     if state == "blocked":
         hf.errors.append("host blocked the scan part-way - file checks incomplete")

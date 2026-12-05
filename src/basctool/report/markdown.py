@@ -50,12 +50,50 @@ def render(r: RunResult) -> str:
     if counts:
         bullets.append(f"**File findings:** {counts['high']} high · {counts['medium']} medium · "
                        f"{counts['low']} low · {counts['info']} info")
+    cc = common.cve_counts(r) if r.vulns else None
+    if cc:
+        bullets.append(f"**Possible CVEs:** {cc['critical']} critical · {cc['high']} high · "
+                       f"{cc['medium']} medium" + (f" · {cc['kev']} KEV" if cc['kev'] else ""))
+    tko = common.takeovers(r)
+    if tko:
+        bullets.append(f"**Subdomain takeover candidates:** {len(tko)}")
     L += [f"- {b}" for b in bullets] + [""]
     blocks = common.block_rows(r)
     if blocks:
         L += ["> [!WARNING]", "> **Firewall / WAF blocking detected** - some results are incomplete.", ""]
         L += _table(["Host", "Stage", "State", "Why", "What the tool did"], [list(b) for b in blocks])
         L += ["", f"_{common.BLOCK_ADVICE}_", ""]
+    if tko or (cc and cc["kev"]):
+        L += ["> [!CAUTION]"]
+        if tko:
+            L.append(f"> {len(tko)} possible subdomain takeover(s) - see the Subdomain takeover section.")
+        if cc and cc["kev"]:
+            L.append(f"> {cc['kev']} CVE(s) are in CISA's Known Exploited Vulnerabilities list.")
+        L.append("")
+
+    # ------------------------------------------------------------------ vulnerabilities
+    if r.vulns:
+        L += ["## Possible vulnerabilities (version-based)", ""]
+        rows = common.vuln_rows(r)
+        if rows:
+            L += _table(["Severity", "CVSS", "CVE", "Service", "Where", "KEV", "EPSS", "Summary"],
+                        [[cve.severity, cve.cvss, f"[{cve.id}]({cve.url})", f"{sv.product} {sv.version}",
+                          sv.where, "yes" if cve.kev else "", f"{cve.epss:.0%}" if cve.epss is not None else "",
+                          cve.summary] for sv, cve in rows]) + [""]
+        else:
+            L += ["No version-based CVE matches.", ""]
+        L += ["_Version-based matches are leads, not proof: a back-ported fix can keep the same "
+              "version string. Confirm before reporting._", ""]
+        no_ver = [sv for sv in r.vulns if not sv.cves]
+        if no_ver:
+            L += _details(f"{len(no_ver)} service(s) with no match",
+                          _table(["Service", "Where", "CPE", "Note"],
+                                 [[f"{s.product} {s.version}", s.where, s.cpe, s.note] for s in no_ver]))
+
+    # ------------------------------------------------------------------ takeover
+    if tko:
+        L += ["## Subdomain takeover", ""]
+        L += _table(["Subdomain", "Finding"], [list(t) for t in tko]) + [""]
 
     # ------------------------------------------------------------------ findings
     if r.files:
@@ -121,6 +159,47 @@ def render(r: RunResult) -> str:
             L += _table(headers, rows) + [""]
         else:
             L += ["None found.", ""]
+
+    # ------------------------------------------------------------------ JS analysis
+    secrets = common.js_findings(r, "secret")
+    endpoints = common.js_findings(r, "endpoint")
+    if secrets or endpoints:
+        L += ["## JavaScript analysis", ""]
+        if secrets:
+            L += ["### Possible secrets in JavaScript", ""]
+            L += _table(["Type", "Value", "In file"],
+                        [[f.detail, f.value, f.url] for f in secrets]) + [""]
+        if endpoints:
+            L += _details(f"{len(endpoints)} endpoint(s) extracted from JavaScript",
+                          _table(["Endpoint", "In file"], [[f.value, f.url] for f in endpoints[:1000]]))
+
+    # ------------------------------------------------------------------ email & hardening
+    em = common.email_security(r)
+    if em:
+        L += ["## Email security (SPF / DMARC / DKIM)", ""]
+        L += _table(["", ""], [[k, v] for k, v in (
+            ("SPF", em.spf or "(none)"), ("SPF policy", em.spf_policy),
+            ("DMARC", em.dmarc or "(none)"), ("DMARC policy", em.dmarc_policy),
+            ("DKIM selectors found", ", ".join(em.dkim_selectors) or "(none of the common ones)")) if v]) + [""]
+        if em.issues:
+            L += ["Issues:"] + [f"- {i}" for i in em.issues] + [""]
+
+    zt = common.zone_transfers(r, vulnerable_only=False)
+    if zt:
+        L += ["## DNS zone transfer (AXFR)", ""]
+        L += _table(["Nameserver", "Status", "Records", "Note"],
+                    [[z.nameserver, z.status, z.records, z.note] for z in zt]) + [""]
+
+    hdr = common.sec_header_rows(r)
+    tls = common.tls_issue_rows(r)
+    if hdr or tls:
+        L += ["## HTTP & TLS hardening", ""]
+        if hdr:
+            L += _table(["URL", "Header", "Severity", "Note"], [list(row) for row in hdr]) + [""]
+        for url, issues in tls:
+            L += [f"- **TLS {url}:** " + "; ".join(issues)]
+        if tls:
+            L += [""]
 
     # ------------------------------------------------------------------ DNS
     dns = common.dns_rows(r)
