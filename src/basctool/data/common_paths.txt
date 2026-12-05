@@ -1,0 +1,79 @@
+# path [signature-regex]  (signature checked on the first 512 bytes, GET only for these)
+/.git/HEAD	^ref: refs/|^[0-9a-f]{40}
+/.git/config	\[core\]
+/.gitignore
+/.svn/entries	^\d+\s|svn
+/.svn/wc.db	^SQLite format
+/.hg/requires
+/.bzr/README
+/.DS_Store	Bud1
+/.env	^[A-Z0-9_]+\s*=
+/.env.local	^[A-Z0-9_]+\s*=
+/.env.production	^[A-Z0-9_]+\s*=
+/.env.bak	^[A-Z0-9_]+\s*=
+/.htaccess
+/.htpasswd	^[^:\s]+:
+/.npmrc
+/.dockerenv
+/.aws/credentials	\[default\]|aws_access_key_id
+/.ssh/id_rsa	BEGIN
+/.vscode/sftp.json	"host"
+/.idea/workspace.xml	<project
+/config.php.bak
+/config.inc.php.bak
+/wp-config.php.bak
+/wp-config.php.old
+/wp-config.php~
+/web.config	<configuration
+/web.config.bak
+/appsettings.json	^\s*\{
+/config.json	^\s*\{
+/config.yaml
+/config.yml
+/settings.py
+/docker-compose.yml	services:|version:
+/Dockerfile	^FROM\s
+/package.json	^\s*\{
+/composer.json	^\s*\{
+/composer.lock
+/phpinfo.php	phpinfo|PHP Version
+/info.php	phpinfo|PHP Version
+/server-status	Apache Server Status
+/server-info	Apache Server Information
+/backup.zip	^PK
+/backup.tar.gz	^\x1f\x8b
+/backup.sql
+/backup.rar	^Rar!
+/backup.7z	^7z
+/site.zip	^PK
+/www.zip	^PK
+/db.sql
+/database.sql
+/dump.sql
+/data.sql
+/db.sqlite	^SQLite format
+/database.sqlite	^SQLite format
+/error.log
+/error_log
+/debug.log
+/logs/error.log
+/storage/logs/laravel.log
+/admin/
+/administrator/
+/phpmyadmin/
+/adminer.php
+/actuator	_links
+/actuator/env	propertySources|activeProfiles
+/actuator/heapdump
+/api/swagger.json	swagger|openapi
+/swagger.json	swagger|openapi
+/openapi.json	openapi
+/swagger-ui.html
+/v2/api-docs	swagger
+/graphql
+/crossdomain.xml	cross-domain-policy
+/clientaccesspolicy.xml	access-policy
+/elmah.axd
+/trace.axd
+/WEB-INF/web.xml	<web-app
+/.well-known/openid-configuration	issuer

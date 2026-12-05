@@ -1,2 +1,161 @@
-# BascTool
-This tool helps me for my first scans.
+# BascTool (`basctool`)
+
+Scope-safe, modular recon CLI for **authorized** red-team engagements. One command runs four
+stages against a domain, URL or IP and writes JSON and Markdown reports:
+
+| Stage | What it does |
+|---|---|
+| `info` | DNS (A, AAAA, CNAME, MX, NS, TXT), reverse DNS, WHOIS/RDAP for the domain and its IPs, HTTP(S) fingerprint (status, redirects, title, headers, cookies, tech), TLS certificate, CDN/WAF hints |
+| `ports` | TCP 1–1024 plus common high ports. Uses nmap `-sS -sV -T2` (`-sT` without root) and parses its XML output. Falls back to a rate-limited Python connect scan |
+| `subs` | Passive sources (crt.sh, certificate SANs, subfinder, SecurityTrails/VirusTotal keys) plus optional DNS brute force with wildcard detection. Resolves each name, triages it against the scope, checks for live HTTP(S) and port-scans every in-scope subdomain, scanning each IP once |
+| `files` | Wayback CDX/gau historical URLs filtered to interesting extensions, robots.txt, sitemap.xml, security.txt, common sensitive paths, directory listings, and optional dir brute force (ffuf or built-in) with soft-404 detection |
+
+> ⚠ Use only against systems you are explicitly authorized to test. The scope file is
+> mandatory, and the tool refuses to touch anything outside it.
+
+## Install
+
+Requires Python 3.11 or newer.
+
+```bash
+git clone <this repo> && cd BascTool
+python -m venv .venv && . .venv/bin/activate
+pip install -e .            # or: pip install -e '.[dev]' for tests
+```
+
+Core dependencies: `typer`, `rich`, `httpx`, `dnspython`, `ipwhois`, `python-whois`, `pyyaml`.
+
+### Optional external tools
+
+The tool finds these with `shutil.which`. If one is missing, it prints a warning and uses the
+fallback.
+
+| Tool | Used for | Fallback when missing |
+|---|---|---|
+| [nmap](https://nmap.org) | Port/service/version scan | Python TCP connect scan with banner grab (no version detection) |
+| [subfinder](https://github.com/projectdiscovery/subfinder) | More passive subdomain sources | crt.sh, SANs and API keys only |
+| [ffuf](https://github.com/ffuf/ffuf) | Fast dir brute force (`-ac` auto-calibration) | Built-in async brute force with soft-404 detection |
+| [gau](https://github.com/lc/gau) | More historical URL sources | Wayback CDX only |
+
+A SYN scan (`-sS`) needs root or `CAP_NET_RAW`. Without it, `-sT` is used automatically.
+
+## Usage
+
+```bash
+basctool <target> --scope scope.txt [options]
+```
+
+```bash
+# Everything, passive subdomains only
+basctool example.com --scope scope.txt
+
+# Selected stages, URL input
+basctool https://app.example.com:8443/login --scope scope.txt --stages info,files
+
+# Active subdomain + directory brute force with custom wordlists
+basctool example.com -s scope.txt --brute --wordlist subs.txt --files-wordlist dirs.txt
+
+# Quieter: 2 req/s, 2 concurrent, skip host discovery
+basctool 203.0.113.10 -s scope.txt --rate 2 --concurrency 2 --pn
+
+# Resume the last unfinished run for this target (completed stages and scanned IPs are skipped)
+basctool example.com -s scope.txt --resume
+```
+
+| Option | Meaning |
+|---|---|
+| `--scope/-s FILE` | **Required.** Scope file (see below) |
+| `--stages` | `info,ports,subs,files` or `all` (default) |
+| `--brute` | Enable DNS brute force (subs) and dir brute force (files) |
+| `--wordlist` | Subdomain brute-force wordlist. Also used for dir brute force when `subs` is not run |
+| `--files-wordlist` | Dir/file brute-force wordlist |
+| `--resume` / `--run-dir DIR` | Resume the latest unfinished run or a specific run directory |
+| `--config/-c` | YAML config (`./config.yaml` is loaded automatically if present) |
+| `--rate`, `--dns-rate`, `--concurrency`, `--scan-concurrency`, `--timeout` | Throttling |
+| `--ports` | Base port spec (default `1-1024`). The curated high ports are always added |
+| `--pn` | Pass `-Pn` to nmap |
+| `--allow-cdn-http` | Allow HTTP probing of in-scope names that sit behind a CDN (CDN IPs are still never port-scanned) |
+| `--output-dir` | Base results directory (default `results/`) |
+
+Exit codes: `0` ok, `2` bad input/config, `3` target not in scope, `130` interrupted.
+
+## Scope file
+
+```text
+example.com            # example.com and all subdomains
+*.dev.example.org      # subdomains of dev.example.org only
+=www.example.net       # exactly this host
+203.0.113.0/24         # CIDR
+198.51.100.7           # single IP
+!legacy.example.com    # exclusion (domain, IP or CIDR) - always wins
+```
+
+Scope rules:
+
+* The tool checks the target before sending any traffic. If the target is out of scope, it exits with code 3.
+* A discovered name is in scope only if it matches a domain entry and no exclusion.
+* If the scope file contains any IP or CIDR entries (**strict IP mode**), every IP a name
+  resolves to must also be inside those ranges.
+* **Third-party/CDN detection** uses three signals: CNAME chains to CDN or SaaS providers
+  (CloudFront, Akamai, Fastly, Cloudflare, Azure, GitHub Pages, Heroku, Shopify, …),
+  Cloudflare's published IP ranges, and origin ASN names looked up over DNS from Team Cymru.
+  Names that resolve to such IPs are listed as **out of scope** and get no port scan, no live
+  check and no file checks. The main target behind a CDN keeps its passive DNS/WHOIS lookups.
+  HTTP probing of it needs `--allow-cdn-http`.
+* Redirects are followed only while they stay in scope.
+
+## Output
+
+```
+results/<target>_<YYYYmmdd-HHMMSS>/
+  state.json    # checkpoint after every stage / host (used by --resume)
+  report.json   # full structured result (dataclasses -> JSON)
+  report.md     # human-readable report
+```
+
+## Politeness and safety defaults
+
+* 5 HTTP requests/s and 20 DNS queries/s, applied globally. 5 concurrent requests, 2
+  concurrent host scans, 10 s timeouts.
+* nmap runs with `-T2 --max-rate 50 --host-timeout 30m`.
+* Stage 4 sends only `HEAD` requests. A `GET` is sent only to verify a content signature,
+  check for soft-404s, or detect a directory listing. These GETs use `Range: bytes=0-511`
+  and stop reading after 512 bytes, so file bodies are never downloaded. The only files read
+  in full (capped at 256 KB) are robots.txt, sitemap.xml and security.txt.
+* Cookie values are never stored, only names and flags.
+
+## Configuration
+
+See [`config.example.yaml`](config.example.yaml). API keys can also come from the environment:
+`BASCTOOL_SECURITYTRAILS_KEY`, `BASCTOOL_VIRUSTOTAL_KEY`. Throttling can be set with
+`BASCTOOL_RATE`, `BASCTOOL_DNS_RATE`, `BASCTOOL_CONCURRENCY` and `BASCTOOL_TIMEOUT`.
+
+## Development
+
+```bash
+pip install -e '.[dev]'
+pytest -q
+```
+
+The tests run offline. They cover the scope/target parsers, the nmap XML parser, and the
+crt.sh/subfinder/RDAP/ipwhois/python-whois/Cymru/CDX/gau/ffuf/robots/sitemap/security.txt
+parsers. They also cover TLS certificate decoding, soft-404 logic, and end-to-end runs of the
+connect scan and file checks against local servers.
+
+Layout:
+
+```
+src/basctool/
+  cli.py          typer entry point
+  runner.py       chains stages, checkpoints, resume
+  models.py       shared dataclass result model
+  scope.py        scope parsing + enforcement
+  context.py      per-run context (scope decisions, resolution cache)
+  intel.py        DNS, ASN (Team Cymru), third-party classification
+  fingerprints.py tech / CDN / WAF signatures
+  net.py          rate limiter, httpx clients, bounded gather
+  tools.py        external tool detection + subprocess helper
+  stages/         info.py, ports.py, subs.py, files.py
+  report/         json_report.py, markdown.py
+  data/           built-in wordlists + sensitive path list
+```
