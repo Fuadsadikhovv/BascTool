@@ -90,12 +90,13 @@ class HostState:
     delay: float = 0.0
     next_at: float = 0.0
     vendor: str | None = None
+    throttled_at: float = 0.0  # monotonic time the host entered "throttled"
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
 class BlockMonitor:
     def __init__(self, base_rate: float, on_block: str = "pause-host",
-                 on_event: Callable[[BlockEvent], None] | None = None):
+                 on_event: Callable[[BlockEvent], None] | None = None, throttle_budget: float = 0.0):
         if on_block not in ON_BLOCK:
             raise ValueError(f"on_block must be one of {', '.join(ON_BLOCK)}")
         self.on_block = on_block
@@ -106,6 +107,8 @@ class BlockMonitor:
         self.stop_requested = False
         self.min_delay = 0.5  # per-host spacing once throttled (s)
         self.max_delay = MAX_DELAY
+        # seconds a host may stay throttled before it counts as blocked (0 = forever)
+        self.throttle_budget = throttle_budget
 
     def _h(self, host: str) -> HostState:
         return self.hosts.setdefault(host, HostState())
@@ -119,6 +122,10 @@ class BlockMonitor:
         if self.stop_requested:
             raise HostBlocked(f"run stopped after a block ({host} not contacted)")
         h = self._h(host)
+        if (h.state == "throttled" and self.throttle_budget
+                and time.monotonic() - h.throttled_at > self.throttle_budget):
+            self._set(host, h, "blocked", f"still throttled by {h.vendor or 'rate limiting'} after "
+                                          f"{self.throttle_budget:.0f}s of slowing down - moving on")
         if h.state == "blocked" and self.on_block != "continue":
             raise HostBlocked(f"{host} paused: blocked ({h.vendor or 'firewall'})")
         if not h.delay and not h.next_at:
@@ -187,6 +194,7 @@ class BlockMonitor:
         h.state = state
         if state == "throttled":
             h.streak = 0
+            h.throttled_at = time.monotonic()
             h.delay = min(max(self.base_interval * 2, self.min_delay), self.max_delay)
             action = f"slowed down to ~{1 / h.delay:.1f} req/s for this host"
         elif self.on_block == "continue":
