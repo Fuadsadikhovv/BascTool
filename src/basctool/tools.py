@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import shutil
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from .console import warn
@@ -29,18 +30,42 @@ class CmdResult:
     timed_out: bool = False
 
 
-async def run_cmd(args: list[str], timeout: float | None = None) -> CmdResult:
-    """Run a command without a shell; kill it on timeout."""
+async def run_cmd(args: list[str], timeout: float | None = None,
+                  heartbeat: Callable[[float], None] | None = None, every: float = 60.0) -> CmdResult:
+    """Run a command without a shell; kill it on timeout.
+
+    `heartbeat(elapsed_seconds)` is called every `every` seconds while the command runs, so
+    long scans show they are still alive instead of looking stuck.
+    """
     proc = await asyncio.create_subprocess_exec(
         *args,
         stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    comm = asyncio.ensure_future(proc.communicate())
     try:
-        out, err = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+        while True:
+            left = None if timeout is None else timeout - (loop.time() - started)
+            if left is not None and left <= 0:
+                raise asyncio.TimeoutError
+            wait = every if heartbeat else left
+            if left is not None and wait is not None:
+                wait = min(wait, left)
+            done, _ = await asyncio.wait({comm}, timeout=wait)
+            if done:
+                out, err = comm.result()
+                break
+            if heartbeat and (left is None or loop.time() - started < timeout):
+                heartbeat(loop.time() - started)
     except asyncio.TimeoutError:
         proc.kill()
-        out, err = await proc.communicate()
+        out, err = await comm
         return CmdResult(-1, out.decode(errors="replace"), err.decode(errors="replace"), True)
+    except BaseException:
+        if proc.returncode is None:
+            proc.kill()
+        raise
     return CmdResult(proc.returncode or 0, out.decode(errors="replace"), err.decode(errors="replace"))

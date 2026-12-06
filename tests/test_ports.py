@@ -26,7 +26,7 @@ def test_build_nmap_args(make_ctx):
     ctx = make_ctx("192.0.2.0/24\n", "192.0.2.10")
     ctx.cfg.ports = "1-1024,3306"
     args = ports.build_nmap_args(ctx, "192.0.2.10", root=True)
-    assert args[:4] == ["nmap", "-sS", "-sV", "-T3"]
+    assert args[:5] == ["nmap", "-sS", "-sV", "--version-light", "-T3"]
     assert args[args.index("-p") + 1] == "1-1024,3306"
     assert args[args.index("--max-retries") + 1] == "3"
     assert "-oX" in args and args[-1] == "192.0.2.10" and "-Pn" not in args
@@ -87,15 +87,20 @@ async def test_nmap_retries_with_pn_when_host_down(make_ctx, monkeypatch):
     ctx = make_ctx("192.0.2.0/24\n", "192.0.2.10")
     calls = []
 
-    async def fake_once(ctx_, ip, path, force_pn):
-        calls.append(force_pn)
-        if not force_pn:
-            return ports.HostScan(ip=ip, status="down")
-        return ports.HostScan(ip=ip, status="up", ports=[ports.Port(443)])
+    ctx.cfg.ports = "top100"  # one chunk only
+    calls = []
 
+    async def fake_once(ctx_, ip, path, force_pn, ports=None, version=True, **kw):
+        calls.append((force_pn, version))
+        if not force_pn:
+            return ports_mod.HostScan(ip=ip, status="down")
+        return ports_mod.HostScan(ip=ip, status="up", ports=[ports_mod.Port(443)])
+
+    ports_mod = ports
     monkeypatch.setattr(ports, "_nmap_once", fake_once)
     hs = await ports.nmap_scan(ctx, "192.0.2.10", "nmap")
-    assert calls == [False, True] and hs.ports[0].port == 443
+    # discovery without -sV, retried with -Pn, then -sV on the open port only
+    assert calls == [(False, False), (True, False), (True, True)] and hs.ports[0].port == 443
     await ctx.net.close()
 
 
@@ -120,3 +125,76 @@ async def test_real_nmap_local(make_ctx):
         server.close()
         await ctx.net.close()
     assert [p.port for p in hs.ports] == [port] and hs.scanner.startswith("nmap")
+
+
+def test_top_n_ports_and_popularity_order():
+    cfg = Config()
+    cfg.ports = "top100"
+    assert len(cfg.port_list()) == 100 and 80 in cfg.port_list()
+    cfg.ports = "top1000"
+    order = cfg.ports_by_popularity()
+    assert order[:3] == [80, 23, 443] and len(order) == len(cfg.port_list())
+    cfg.ports = "top0"
+    import pytest
+    with pytest.raises(ValueError):
+        cfg.port_list()
+
+
+def _fake_nmap(results):
+    """results: list of HostScan returned in order; records each call's (ports, version)."""
+    calls = []
+
+    async def fake_once(ctx_, ip, path, force_pn, ports=None, version=True, **kw):
+        calls.append((list(ports or []), version))
+        return results.pop(0)
+
+    return calls, fake_once
+
+
+async def test_staged_skips_rest_when_everything_filtered(make_ctx, monkeypatch):
+    ctx = make_ctx("192.0.2.0/24\n", "192.0.2.10")
+    calls, fake = _fake_nmap([ports.HostScan(ip="192.0.2.10", status="up", filtered=100)])
+    monkeypatch.setattr(ports, "_nmap_once", fake)
+    hs = await ports.nmap_scan(ctx, "192.0.2.10", "nmap")
+    assert len(calls) == 1 and len(calls[0][0]) == 100 and calls[0][1] is False
+    assert "skipped" in hs.note and hs.error is None
+    await ctx.net.close()
+
+
+async def test_staged_keeps_results_when_later_passes_time_out(make_ctx, monkeypatch):
+    ctx = make_ctx("192.0.2.0/24\n", "192.0.2.10")
+    calls, fake = _fake_nmap([
+        ports.HostScan(ip="192.0.2.10", status="up", ports=[ports.Port(22), ports.Port(443)]),
+        ports.HostScan(ip="192.0.2.10", status="unknown", error="nmap timed out"),
+        ports.HostScan(ip="192.0.2.10", status="unknown", error="nmap timed out"),
+    ])
+    monkeypatch.setattr(ports, "_nmap_once", fake)
+    hs = await ports.nmap_scan(ctx, "192.0.2.10", "nmap")
+    assert [p.port for p in hs.ports] == [22, 443]
+    assert calls[2] == ([22, 443], True)  # -sV only on the open ports
+    assert "remaining" in hs.error and "without versions" in hs.note
+    await ctx.net.close()
+
+
+async def test_staged_merges_versions(make_ctx, monkeypatch):
+    ctx = make_ctx("192.0.2.0/24\n", "192.0.2.10")
+    calls, fake = _fake_nmap([
+        ports.HostScan(ip="192.0.2.10", status="up", ports=[ports.Port(22)]),
+        ports.HostScan(ip="192.0.2.10", status="up", ports=[ports.Port(8443)]),
+        ports.HostScan(ip="192.0.2.10", status="up",
+                       ports=[ports.Port(22, product="OpenSSH"), ports.Port(8443, product="nginx")]),
+    ])
+    monkeypatch.setattr(ports, "_nmap_once", fake)
+    hs = await ports.nmap_scan(ctx, "192.0.2.10", "nmap")
+    assert [(p.port, p.product) for p in hs.ports] == [(22, "OpenSSH"), (8443, "nginx")]
+    assert hs.error is None and hs.note is None
+    await ctx.net.close()
+
+
+async def test_run_cmd_heartbeat_and_timeout():
+    from basctool.tools import run_cmd
+    beats = []
+    res = await run_cmd(["sleep", "5"], timeout=0.5, heartbeat=beats.append, every=0.2)
+    assert res.timed_out and len(beats) >= 1
+    res = await run_cmd(["echo", "hi"], timeout=5, heartbeat=beats.append, every=10)
+    assert res.stdout.strip() == "hi" and not res.timed_out
