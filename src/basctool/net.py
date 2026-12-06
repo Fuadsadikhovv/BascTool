@@ -42,7 +42,7 @@ class Net:
 
     def __init__(self, cfg: Config):
         self.cfg = cfg
-        self.monitor = BlockMonitor(cfg.rate, cfg.on_block)
+        self.monitor = BlockMonitor(cfg.rate, cfg.on_block, throttle_budget=cfg.throttle_budget)
         self.limiter = RateLimiter(cfg.rate)
         self.sem = asyncio.Semaphore(max(1, cfg.concurrency))
         headers = {"User-Agent": cfg.user_agent, "Accept": "*/*"}

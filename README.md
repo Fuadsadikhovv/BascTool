@@ -73,7 +73,9 @@ basctool example.com -s scope.txt --resume
 | `--config/-c` | YAML config (`./config.yaml` is loaded automatically if present) |
 | `--profile/-p` | `quiet`, `normal` (default) or `aggressive` |
 | `--rate`, `--dns-rate`, `--concurrency`, `--scan-concurrency`, `--timeout` | Throttling (override the profile) |
-| `--ports` | `top1000` (default), `full`, or an exact spec like `22,80,443,8000-9000` |
+| `--ports` | `top1000` (default), `topN` such as `top100`, `full`, or an exact spec like `22,80,443,8000-9000` |
+| `--quick/-q` | Fast scan: only the 100 most popular ports, short nmap timeouts, 90 s WAF budget |
+| `--waf-budget SECONDS` | How long a host may keep throttling us (WAF challenge / 429) before it counts as blocked and is skipped. Default 180, `0` = wait forever |
 | `--all-ports` | All 65535 TCP ports |
 | `--all-assets` | Also scan CDN/cloud/third-party hosted hosts under your scope domains (see Modes) |
 | `--verbose/-v` | Show per-host details and notes live |
@@ -124,8 +126,17 @@ results/<target>_<YYYYmmdd-HHMMSS>/
 
 * With the `normal` profile: 5 HTTP requests/s and 20 DNS queries/s, applied globally. 5
   concurrent requests, 2 concurrent host scans, 10 s timeouts.
-* nmap runs with `-T3 --max-rate 100 --max-retries 3 --host-timeout 60m`. If a host hits the
-  timeout, the summary says its results are incomplete.
+* nmap runs with `-T3 --max-rate 100 --max-retries 3` in three passes, so it cannot hang on a
+  firewalled host:
+  1. the 100 most popular ports, open-port discovery only (no `-sV`);
+  2. if the firewall filtered all of them and nothing is open, the remaining ports are
+     **skipped** (the summary says so); otherwise the remaining ports, still without `-sV`;
+  3. `-sV --version-light` on the open ports only.
+
+  Each pass has its own limit (`host_timeout` 20 min, `version_timeout` 5 min). A pass that
+  times out never throws away what earlier passes found: open ports are kept, without versions
+  if needed, and the summary says which part is incomplete. While nmap runs, a "still running"
+  line prints every 2 minutes. `nmap.staged: false` restores the old single `-sV` run.
 * Stage 4 sends only `HEAD` requests. A `GET` is sent only to verify a content signature,
   check for soft-404s, or detect a directory listing. These GETs use `Range: bytes=0-511`
   and stop reading after 512 bytes, so file bodies are never downloaded. The only files read
@@ -142,7 +153,7 @@ Every web request is watched per host. The tool recognises:
 
 | State | When | What happens |
 |---|---|---|
-| 🐢 **throttled** | A 429, or 3+ block pages among the last 20 responses | That host is slowed down (backing off up to 10 s between requests). `Retry-After` is honoured |
+| 🐢 **throttled** | A 429, or 3+ block pages among the last 20 responses | That host is slowed down (backing off up to 10 s between requests). `Retry-After` is honoured. If it is still throttled after `--waf-budget` seconds (default 180), it becomes **blocked** so the run moves on |
 | ⛔ **blocked** | 8 block pages in a row after slowing down, or 10 dropped/timed-out connections in a row | `pause-host` (default): no more requests to that host, other hosts continue. `stop`: the whole run ends cleanly, continue later with `--resume`. `continue`: only warn |
 | ❓ **possible block** | Every random path on a host answers 403/406/429/503 | File results for that host are marked unreliable |
 
@@ -150,6 +161,11 @@ You are told:
 - **live:** an alert line always prints, even without `-v`,
 - **at the end:** a red **Firewall / WAF blocking detected** panel in the summary and a warning at the top of `report.md`,
 - **optionally on the desktop:** with `--notify` (needs `notify-send`, package `libnotify-bin`).
+
+A WAF never stops the port scan: nmap does not go through the HTTP block monitor. If the target
+itself sits behind a CDN/WAF (Cloudflare, Akamai, …), its IPs belong to the CDN and are not port
+scanned. Scan the origin server's IP instead, if it is in your scope
+(`basctool <origin-ip> -s scope.txt`), or use `--all-assets` if your authorization covers the CDN.
 
 WAF block pages are never reported as findings. For nmap, when most ports come back
 *filtered*, the port table notes that a firewall may be hiding open ports.

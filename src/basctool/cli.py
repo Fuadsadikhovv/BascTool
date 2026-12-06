@@ -58,7 +58,12 @@ def main(
     profile: Annotated[Optional[str], typer.Option("--profile", "-p", help="Speed/noise: quiet, normal "
                        "(default) or aggressive.")] = None,
     ports: Annotated[Optional[str], typer.Option(help="Ports: top1000 (default: nmap top 1000 + 1-1024 + common "
-                     "high ports), full, or a spec like 1-1024,8080.")] = None,
+                     "high ports), topN (e.g. top100), full, or a spec like 1-1024,8080.")] = None,
+    quick: Annotated[bool, typer.Option("--quick", "-q", help="Fast scan: only the 100 most popular ports, "
+                     "short nmap timeouts. Use when a firewall makes nmap crawl.")] = False,
+    waf_budget: Annotated[Optional[float], typer.Option("--waf-budget", help="Seconds a host may keep "
+                          "throttling us (WAF challenges / 429) before it is treated as blocked and "
+                          "skipped (default 180, 0 = wait forever).")] = None,
     all_ports: Annotated[bool, typer.Option("--all-ports", help="Scan all 65535 TCP ports (same as --ports full).")] = False,
     all_assets: Annotated[bool, typer.Option("--all-assets", help="Scan EVERY host under your scope domains, "
                           "including CDN/cloud/third-party hosted ones and IPs outside listed ranges. "
@@ -100,6 +105,18 @@ def main(
         cfg.nmap.pn = True
     if allow_cdn_http:
         cfg.allow_cdn_http = True
+    if quick:
+        cfg.ports = ports or "top100"
+        cfg.nmap.host_timeout = "10m"
+        cfg.nmap.version_timeout = "3m"
+        cfg.nmap.max_retries = min(cfg.nmap.max_retries, 2)
+        if waf_budget is None:
+            cfg.throttle_budget = min(cfg.throttle_budget or 90.0, 90.0)
+    if waf_budget is not None:
+        if waf_budget < 0:
+            console.print("[red]error:[/red] --waf-budget must be 0 or more")
+            raise typer.Exit(2)
+        cfg.throttle_budget = waf_budget
     if all_ports:
         cfg.ports = "full"
     if all_assets:

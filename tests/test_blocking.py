@@ -110,3 +110,17 @@ async def test_waf_pages_are_not_findings(make_ctx):
         403, headers={"cf-mitigated": "challenge"}))
     assert await files.check_url(ctx, "https://example.com/.env", "common-path", []) is None
     await ctx.net.close()
+
+
+async def test_throttle_budget_turns_long_throttling_into_block():
+    import time
+    events: list[BlockEvent] = []
+    m = BlockMonitor(5.0, "pause-host", events.append, throttle_budget=60)
+    m.min_delay = m.max_delay = 0.001
+    m.observe_response("h", 429, {})
+    assert m.state("h") == "throttled"
+    await m.before("h")  # within budget: still allowed
+    m.hosts["h"].throttled_at = time.monotonic() - 61
+    with pytest.raises(HostBlocked):
+        await m.before("h")
+    assert m.state("h") == "blocked" and "after 60s" in events[-1].reason
